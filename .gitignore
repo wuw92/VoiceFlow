@@ -4,6 +4,9 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
+dist/
+.build_cache/
+build/
 
 # Local secrets, temp files, runtime state, logs & user data
 .env

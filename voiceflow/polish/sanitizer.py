@@ -1,0 +1,132 @@
+# coding: utf-8
+"""ASR token sanitization, zero-harm disfluency cleanup, Tier-0 bypass routing, and safety guardrails."""
+
+from __future__ import annotations
+
+import re
+from typing import Tuple
+
+# Strip control tokens like /sil, <|zh|>, <|EMO_UNKNOWN|>, [noise]
+_CTRL_TOKEN_RE = re.compile(r"(?:<\|[^|>]{1,32}\|>|/sil\b|\[(?:sil|noise|blank|unk)\])", re.IGNORECASE)
+_MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
+
+# Leading spoken fillers only when followed by pause punctuation (safe, zero false positives)
+_LEAD_FILLER_RE = re.compile(r"^(?:嗯+|呃+|额+|啊+|那个|就是说?)[，,、\s]+")
+# Mid-sentence isolated filler sandwiched by pauses
+_MID_FILLER_RE = re.compile(r"([，,。！？；：])(?:嗯+|呃+|额+|啊+)[，,、]+")
+# Repeated identical filler words ("就是就是", "然后然后")
+_DUP_CONNECTOR_RE = re.compile(r"(就是|然后|那个|其实)\1+")
+
+# Signs that an utterance benefits from LLM polishing
+_LLM_TRIGGER_FILLERS_RE = re.compile(r"(?:^|[，,。！？\s])(?:呃+|嗯+|额+|那个|就是说|怎么说呢|然后的话)(?:$|[，,。！？\s])")
+_SELF_CORRECTION_RE = re.compile(r"(?:不对|不是|我是说|重说|改成|应该是|算了)")
+_STUTTER_RE = re.compile(r"([\u4e00-\u9fff]{2,4})[，,\s]*\1")
+_ASCII_TOKEN_RE = re.compile(r"[A-Za-z]{2,}")
+
+# Safety guardrail patterns
+_CHAT_PREFIX_RE = re.compile(
+    r"^(?:好的|当然|没问题|以下是|这是润色|润色后|修改后|整理后|为您|Sure|Here is|Polished|Revised)[：:，,\s]",
+    re.IGNORECASE,
+)
+_NEGATION_RE = re.compile(
+    r"(?:不要|不能|不可|不得|千万别|绝对不|切勿|不要去|不许|禁止|严禁|别删|别改|别动|别关|别停|勿|\bdo\s+not\b|\bdon't\b|\bnever\b|\bno\b|\bnot\b)",
+    re.IGNORECASE,
+)
+_ALL_DIGIT_RE = re.compile(r"\d+(?:\.\d+)*")
+
+
+def sanitize_asr_text(text: str) -> str:
+    if not text:
+        return ""
+    s = _CTRL_TOKEN_RE.sub("", text)
+    s = _MULTI_SPACE_RE.sub(" ", s).strip()
+    if re.fullmatch(r"(?:sil|noise|blank|unk)[.。!！]?", s, re.IGNORECASE):
+        return ""
+    return s
+
+
+def clean_disfluencies(text: str) -> str:
+    """Deterministic <1ms cleanup that strictly preserves valid Chinese reduplications (看看/慢慢/谢谢)."""
+    if not text:
+        return ""
+    s = sanitize_asr_text(text)
+    s = _LEAD_FILLER_RE.sub("", s)
+    s = _MID_FILLER_RE.sub(r"\1", s)
+    s = _DUP_CONNECTOR_RE.sub(r"\1", s)
+    s = re.sub(r"([，,。！？]){2,}", r"\1", s)
+    s = re.sub(r"^[，,、；：]+", "", s)
+    return s.strip()
+
+
+def needs_llm_polish(text: str, *, max_clean_chars: int = 24) -> Tuple[bool, str]:
+    """
+    Tier-0 fast-path router:
+    Returns (needs_llm, reason). Clean short sentences bypass LLM completely for <1ms latency.
+    """
+    s = sanitize_asr_text(text)
+    if not s:
+        return False, "empty"
+    if max_clean_chars <= 0:
+        return True, "tier0_disabled"
+    if len(s) > max_clean_chars:
+        return True, "length_exceeds_tier0"
+    if _LLM_TRIGGER_FILLERS_RE.search(s):
+        return True, "filler_detected"
+    if _SELF_CORRECTION_RE.search(s):
+        return True, "self_correction"
+    if _STUTTER_RE.search(s):
+        return True, "phrase_stutter"
+    if _ASCII_TOKEN_RE.search(s):
+        return True, "english_tech_term"
+    return False, "clean_tier0_bypass"
+
+
+def _char_bigrams(s: str) -> set[str]:
+    norm = re.sub(r"[\s，,。！？、；：\"'‘’“”（）()\[\]\-—…·]", "", s.lower())
+    if len(norm) < 2:
+        return {norm} if norm else set()
+    return {norm[i : i + 2] for i in range(len(norm) - 1)}
+
+
+def validate_polished_output(raw_text: str, polished_text: str) -> Tuple[bool, str, str]:
+    """
+    Anti-hallucination safety circuit breaker.
+    Returns (accepted, final_text, reason). On rejection, falls back safely to clean_disfluencies(raw_text).
+    """
+    raw = sanitize_asr_text(raw_text)
+    fallback = clean_disfluencies(raw) or raw
+    out = sanitize_asr_text(polished_text)
+
+    if not out:
+        return False, fallback, "empty_output"
+    if _CHAT_PREFIX_RE.search(out):
+        return False, fallback, "chat_prefix"
+
+    raw_len = max(1, len(raw))
+    ratio = len(out) / raw_len
+    if raw_len >= 8 and ratio < 0.45:
+        return False, fallback, f"too_short:{ratio:.2f}"
+    # Enforce strict length bounds even on short inputs ("stop" -> full unrelated sentence)
+    if (raw_len < 6 and len(out) > raw_len * 2 + 4) or (raw_len >= 6 and ratio > 1.75 and (len(out) - raw_len) > 15):
+        return False, fallback, f"too_long:{ratio:.2f}"
+
+    # Per-clause negation preservation: output must not drop negation occurrences
+    raw_negs = _NEGATION_RE.findall(raw)
+    if raw_negs and len(_NEGATION_RE.findall(out)) < len(raw_negs):
+        return False, fallback, "negation_dropped"
+
+    # Ordered numeric token preservation of EVERY length (1, 80, 443, 6016, 3.12)
+    raw_nums = _ALL_DIGIT_RE.findall(raw)
+    if raw_nums and _ALL_DIGIT_RE.findall(out) != raw_nums:
+        return False, fallback, "digits_mutated"
+
+    # Bigram/token retention check prevents topic drift on both short and long text
+    b_raw = _char_bigrams(raw)
+    b_out = _char_bigrams(out)
+    if b_raw:
+        overlap = len(b_raw & b_out) / len(b_raw)
+        min_ov = 0.25 if raw_len >= 10 else 0.35
+        if overlap < min_ov:
+            return False, fallback, f"low_overlap:{overlap:.2f}"
+
+    return True, out, "ok"

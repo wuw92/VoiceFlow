@@ -1,0 +1,618 @@
+# coding: utf-8
+"""Windows platform layer: COM UIA worker, UIPI detection, safe clipboard paste with async restore, autostart."""
+
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import queue
+import re
+import sys
+import threading
+import time
+from typing import List, Optional, Protocol, Tuple
+
+import psutil
+
+from voiceflow.logging_setup import logger
+
+_TERMINAL_APPS = {
+    "windowsterminal.exe", "wt.exe", "cmd.exe", "powershell.exe", "pwsh.exe",
+    "conhost.exe", "mintty.exe", "wezterm-gui.exe", "alacritty.exe", "tabby.exe",
+}
+_CHAT_APPS = {
+    "weixin.exe", "wechat.exe", "qq.exe", "tim.exe", "teams.exe", "ms-teams.exe",
+    "slack.exe", "discord.exe", "feishu.exe", "lark.exe", "dingtalk.exe", "telegram.exe",
+}
+
+_CF_UNICODETEXT = 13
+_GMEM_MOVEABLE = 0x0002
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_TOKEN_QUERY = 0x0008
+_TOKEN_ELEVATION = 20
+_ERROR_ACCESS_DENIED = 5
+_VK_CONTROL = 0x11
+_VK_V = 0x56
+_KEYEVENTF_KEYUP = 0x0002
+
+
+@dataclass(frozen=True)
+class WindowSnapshot:
+    hwnd: int = 0
+    pid: int = 0
+    app_name: str = ""
+    window_title: str = ""
+    cursor_context: str = ""
+    is_elevated: bool = False
+
+
+@dataclass(frozen=True)
+class DeliveryResult:
+    ok: bool
+    pasted: bool
+    kept_in_clipboard: bool
+    reason: str = ""
+    delivered_text: str = ""
+
+
+class TextDeliverer(Protocol):
+    def deliver(self, text: str, target: WindowSnapshot) -> DeliveryResult: ...
+
+
+# ==================== 64-bit safe Win32 helpers ====================
+
+def _setup_win32_types():
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    k32.GlobalAlloc.restype = wintypes.HGLOBAL
+    k32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    k32.GlobalLock.restype = ctypes.c_void_p
+    k32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    k32.GlobalUnlock.restype = wintypes.BOOL
+    k32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    k32.GlobalFree.restype = wintypes.HGLOBAL
+
+    adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    adv.OpenProcessToken.restype = wintypes.BOOL
+    adv.GetTokenInformation.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+    ]
+    adv.GetTokenInformation.restype = wintypes.BOOL
+
+    u32.GetForegroundWindow.argtypes = []
+    u32.GetForegroundWindow.restype = wintypes.HWND
+    u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    u32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    u32.GetWindowTextLengthW.restype = ctypes.c_int
+    u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    u32.GetWindowTextW.restype = ctypes.c_int
+    u32.OpenClipboard.argtypes = [wintypes.HWND]
+    u32.OpenClipboard.restype = wintypes.BOOL
+    u32.CloseClipboard.argtypes = []
+    u32.CloseClipboard.restype = wintypes.BOOL
+    u32.EmptyClipboard.argtypes = []
+    u32.EmptyClipboard.restype = wintypes.BOOL
+    u32.GetClipboardData.argtypes = [wintypes.UINT]
+    u32.GetClipboardData.restype = wintypes.HANDLE
+    u32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    u32.SetClipboardData.restype = wintypes.HANDLE
+    u32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+    u32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+    u32.GetClipboardSequenceNumber.argtypes = []
+    u32.GetClipboardSequenceNumber.restype = wintypes.DWORD
+    return k32, u32, adv
+
+
+_K32, _U32, _ADV = _setup_win32_types()
+
+
+def is_process_elevated(pid: int) -> bool:
+    """Accurate 64-bit UIPI elevation check (returns True on ERROR_ACCESS_DENIED too)."""
+    if not pid or pid <= 0:
+        return False
+    ctypes.set_last_error(0)
+    hproc = _K32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not hproc:
+        return ctypes.get_last_error() == _ERROR_ACCESS_DENIED
+    try:
+        htok = wintypes.HANDLE()
+        ctypes.set_last_error(0)
+        if not _ADV.OpenProcessToken(hproc, _TOKEN_QUERY, ctypes.byref(htok)):
+            return ctypes.get_last_error() == _ERROR_ACCESS_DENIED
+        try:
+            elev = wintypes.DWORD(0)
+            ret_len = wintypes.DWORD(0)
+            ok = _ADV.GetTokenInformation(
+                htok, _TOKEN_ELEVATION, ctypes.byref(elev), ctypes.sizeof(elev), ctypes.byref(ret_len)
+            )
+            return bool(ok and elev.value != 0)
+        finally:
+            _K32.CloseHandle(htok)
+    finally:
+        _K32.CloseHandle(hproc)
+
+
+def get_foreground_window_info() -> Tuple[int, int, str, str]:
+    """Return (hwnd, pid, process_name_lower, window_title)."""
+    hwnd = int(_U32.GetForegroundWindow() or 0)
+    if not hwnd:
+        return 0, 0, "", ""
+    pid_val = wintypes.DWORD(0)
+    _U32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+    pid = int(pid_val.value)
+
+    length = _U32.GetWindowTextLengthW(hwnd)
+    title = ""
+    if length > 0:
+        buf = ctypes.create_unicode_buffer(length + 1)
+        _U32.GetWindowTextW(hwnd, buf, length + 1)
+        title = buf.value.strip()
+
+    app_name = ""
+    if pid > 0:
+        try:
+            app_name = (psutil.Process(pid).name() or "").lower()
+        except Exception:
+            pass
+    return hwnd, pid, app_name, title
+
+
+# ==================== Dedicated single-thread COM UIA Worker ====================
+
+class _UiaContextWorker:
+    """
+    Dedicated STA COM worker to read true caret/selection text via TextPattern.GetSelection().
+    Fixes P1-24: uses TextUnit_Character=0 (NOT TextUnit_Format=1), enforces request deadlines,
+    and verifies focused element belongs to target_pid so context never leaks across windows.
+    """
+
+    def __init__(self):
+        self._req_q: "queue.Queue[Tuple[int, int, float, threading.Event, List[str]]]" = queue.Queue()
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="vf-uia-com")
+        self._thread.start()
+
+    def read_context(self, target_hwnd: int, target_pid: int, timeout: float = 0.16) -> str:
+        ev = threading.Event()
+        box: List[str] = []
+        deadline = time.monotonic() + timeout
+        try:
+            self._req_q.put_nowait((target_hwnd, target_pid, deadline, ev, box))
+        except Exception:
+            return ""
+        if ev.wait(timeout=timeout) and box:
+            return box[0]
+        return ""
+
+    def _loop(self) -> None:
+        try:
+            import comtypes
+            import comtypes.client
+
+            comtypes.CoInitialize()
+            uia = comtypes.client.CreateObject("{ff48dba4-60ef-4201-aa87-54103eef594e}")
+            uia_mod = comtypes.client.GetModule("UIAutomationCore.dll")
+            uia = uia.QueryInterface(uia_mod.IUIAutomation)
+            text_unit_char = int(getattr(uia_mod, "TextUnit_Character", 0))
+            ep_start = int(getattr(uia_mod, "TextPatternRangeEndpoint_Start", 0))
+            ep_end = int(getattr(uia_mod, "TextPatternRangeEndpoint_End", 1))
+        except Exception as e:
+            logger.debug(f"[UIA] COM init unavailable: {e}")
+            uia = None
+            uia_mod = None
+            text_unit_char = 0
+            ep_start = 0
+            ep_end = 1
+
+        while True:
+            target_hwnd, target_pid, deadline, ev, box = self._req_q.get()
+            text = ""
+            if time.monotonic() < deadline and uia is not None and uia_mod is not None:
+                try:
+                    el = uia.GetFocusedElement()
+                    if el is not None:
+                        el_pid = int(getattr(el, "CurrentProcessId", 0) or 0)
+                        cur_hwnd = int(_U32.GetForegroundWindow() or 0)
+                        # Verify focused element belongs to the captured foreground window/process
+                        if (target_pid and el_pid and el_pid != target_pid) or (target_hwnd and cur_hwnd and cur_hwnd != target_hwnd):
+                            el = None
+                    if el is not None:
+                        try:
+                            tp_unk = el.GetCurrentPattern(10014)  # UIA_TextPatternId
+                            if tp_unk:
+                                tp = tp_unk.QueryInterface(uia_mod.IUIAutomationTextPattern)
+                                sels = tp.GetSelection()
+                                if sels and sels.Length > 0:
+                                    rng = sels.GetElement(0).Clone()
+                                    try:
+                                        rng.MoveEndpointByUnit(ep_start, text_unit_char, -180)
+                                        rng.MoveEndpointByUnit(ep_end, text_unit_char, 80)
+                                    except Exception:
+                                        pass
+                                    text = (rng.GetText(300) or "").strip()
+                        except Exception:
+                            pass
+
+                        if not text:
+                            try:
+                                vp_unk = el.GetCurrentPattern(10002)  # UIA_ValuePatternId
+                                if vp_unk:
+                                    vp = vp_unk.QueryInterface(uia_mod.IUIAutomationValuePattern)
+                                    val = (vp.CurrentValue or "").strip()
+                                    if val:
+                                        text = val[-260:]
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+            box.append(text[:300])
+            ev.set()
+
+
+_UIA_WORKER: Optional[_UiaContextWorker] = None
+_UIA_LOCK = threading.Lock()
+
+
+def _get_uia_worker() -> _UiaContextWorker:
+    global _UIA_WORKER
+    with _UIA_LOCK:
+        if _UIA_WORKER is None:
+            _UIA_WORKER = _UiaContextWorker()
+        return _UIA_WORKER
+
+
+def capture_window_identity_fast() -> WindowSnapshot:
+    """Zero-blocking <1ms foreground window identity capture (no COM UIA on recording-start critical path)."""
+    hwnd, pid, app_name, title = get_foreground_window_info()
+    elevated = is_process_elevated(pid) if pid else False
+    ctx = f"窗口标题: {title[:100]}" if title else ""
+    return WindowSnapshot(
+        hwnd=hwnd,
+        pid=pid,
+        app_name=app_name,
+        window_title=title,
+        cursor_context=ctx,
+        is_elevated=elevated,
+    )
+
+
+def read_caret_window_text(target_hwnd: int, target_pid: int, *, timeout: float = 0.14) -> str:
+    """Read bounded caret-adjacent text from a specific non-elevated window via the shared STA UIA worker."""
+    if not target_hwnd or not target_pid:
+        return ""
+    return _get_uia_worker().read_context(target_hwnd, target_pid, timeout=timeout)
+
+
+def enrich_snapshot_with_uia(snap: WindowSnapshot, *, timeout: float = 0.16) -> WindowSnapshot:
+    """Asynchronously enrich a WindowSnapshot with caret-adjacent UIA text (verifying target hasn't switched)."""
+    if snap.is_elevated or not snap.hwnd or not snap.pid:
+        return snap
+    caret = _get_uia_worker().read_context(snap.hwnd, snap.pid, timeout=timeout)
+    if not caret:
+        return snap
+    cur_hwnd, cur_pid, _, _ = get_foreground_window_info()
+    if cur_hwnd != snap.hwnd or cur_pid != snap.pid:
+        return snap
+    parts = [f"窗口标题: {snap.window_title[:100]}"] if snap.window_title else []
+    parts.append(f"光标附近: {caret[:240]}")
+    return WindowSnapshot(
+        hwnd=snap.hwnd,
+        pid=snap.pid,
+        app_name=snap.app_name,
+        window_title=snap.window_title,
+        cursor_context="\n".join(parts),
+        is_elevated=snap.is_elevated,
+    )
+
+
+def capture_window_snapshot(*, read_cursor_context: bool = True) -> WindowSnapshot:
+    snap = capture_window_identity_fast()
+    if read_cursor_context:
+        return enrich_snapshot_with_uia(snap)
+    return snap
+
+
+_TERM_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_.\-/]{2,28}\b")
+_STOP_TERMS = {
+    "the", "and", "for", "with", "that", "this", "from", "have", "not", "are", "was", "were",
+    "com", "org", "net", "exe", "txt", "http", "https", "www", "windows", "microsoft",
+}
+
+
+def extract_asr_context_terms(snapshot: WindowSnapshot, max_terms: int = 12) -> str:
+    """Extract technical/English identifiers from window title and caret context for ASR bias."""
+    src = f"{snapshot.window_title} {snapshot.cursor_context}"
+    seen: set[str] = set()
+    terms: List[str] = []
+    for m in _TERM_RE.finditer(src):
+        tok = m.group(0).strip(".-_/")
+        low = tok.lower()
+        if len(tok) < 3 or low in _STOP_TERMS or low in seen:
+            continue
+        seen.add(low)
+        terms.append(tok)
+        if len(terms) >= max_terms:
+            break
+    return " ".join(terms)
+
+
+def format_text_for_app(text: str, app_name: str) -> str:
+    """Scene-aware layout adjustment (terminals single-line, chat apps trim trailing newlines)."""
+    if not text:
+        return ""
+    app = (app_name or "").lower()
+    if app in _TERMINAL_APPS:
+        return re.sub(r"\s*\r?\n\s*", " ", text).strip()
+    if app in _CHAT_APPS:
+        return text.rstrip("\r\n")
+    return text
+
+
+# ==================== Native Win32 Clipboard (valid HWND owner + SendInput + serialized tx) ====================
+
+_CF_DIB = 8
+_CF_HDROP = 15
+_CLIP_TX_LOCK = threading.Lock()
+_CLIP_OWNER_HWND: Optional[int] = None
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("ki", _KEYBDINPUT), ("_pad", ctypes.c_byte * 32)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("union", _INPUT_UNION)]
+
+
+_U32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
+_U32.SendInput.restype = wintypes.UINT
+_U32.CreateWindowExW.argtypes = [
+    wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+]
+_U32.CreateWindowExW.restype = wintypes.HWND
+_K32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+_K32.GetModuleHandleW.restype = wintypes.HMODULE
+
+
+def _get_clip_owner_hwnd() -> Optional[int]:
+    global _CLIP_OWNER_HWND
+    if _CLIP_OWNER_HWND:
+        return _CLIP_OWNER_HWND
+    try:
+        hinst = _K32.GetModuleHandleW(None)
+        hwnd = _U32.CreateWindowExW(0, "STATIC", "VFClipOwner", 0, 0, 0, 0, 0, None, None, hinst, None)
+        if hwnd:
+            _CLIP_OWNER_HWND = int(hwnd)
+            return _CLIP_OWNER_HWND
+    except Exception:
+        pass
+    return None
+
+
+def _open_clipboard_retry(retries: int = 8, delay: float = 0.015) -> bool:
+    owner = _get_clip_owner_hwnd()
+    for _ in range(retries):
+        if _U32.OpenClipboard(owner):
+            return True
+        time.sleep(delay)
+    return False
+
+
+def _has_non_text_clipboard_format() -> bool:
+    return bool(_U32.IsClipboardFormatAvailable(_CF_DIB) or _U32.IsClipboardFormatAvailable(_CF_HDROP))
+
+
+def get_clipboard_text() -> Optional[str]:
+    if not _U32.IsClipboardFormatAvailable(_CF_UNICODETEXT):
+        return None
+    if not _open_clipboard_retry():
+        return None
+    try:
+        handle = _U32.GetClipboardData(_CF_UNICODETEXT)
+        if not handle:
+            return None
+        ptr = _K32.GlobalLock(handle)
+        if not ptr:
+            return None
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            _K32.GlobalUnlock(handle)
+    finally:
+        _U32.CloseClipboard()
+
+
+def _set_clipboard_text_unlocked(text: str) -> bool:
+    """Write Unicode text while clipboard is ALREADY open."""
+    data = (text + "\0").encode("utf-16-le")
+    _U32.EmptyClipboard()
+    hmem = _K32.GlobalAlloc(_GMEM_MOVEABLE, len(data))
+    if not hmem:
+        return False
+    ptr = _K32.GlobalLock(hmem)
+    if not ptr:
+        _K32.GlobalFree(hmem)
+        return False
+    ctypes.memmove(ptr, data, len(data))
+    _K32.GlobalUnlock(hmem)
+    if not _U32.SetClipboardData(_CF_UNICODETEXT, hmem):
+        _K32.GlobalFree(hmem)
+        return False
+    return True
+
+
+def set_clipboard_text(text: str) -> bool:
+    if not _open_clipboard_retry():
+        return False
+    try:
+        return _set_clipboard_text_unlocked(text)
+    finally:
+        _U32.CloseClipboard()
+
+
+def _send_ctrl_v() -> bool:
+    """Inject Ctrl+V via SendInput and verify all 4 key events were accepted."""
+    events = (_INPUT * 4)()
+    spec = [
+        (_VK_CONTROL, 0),
+        (_VK_V, 0),
+        (_VK_V, _KEYEVENTF_KEYUP),
+        (_VK_CONTROL, _KEYEVENTF_KEYUP),
+    ]
+    for i, (vk, flags) in enumerate(spec):
+        events[i].type = 1  # INPUT_KEYBOARD
+        events[i].union.ki.wVk = vk
+        events[i].union.ki.dwFlags = flags
+    sent = int(_U32.SendInput(4, events, ctypes.sizeof(_INPUT)))
+    return sent == 4
+
+
+class ClipboardPasteDeliverer:
+    """
+    Serialized safe clipboard deliverer (fixes P1-23):
+    - Fail-closed when target HWND is unknown (0).
+    - Serializes concurrent deliveries with _CLIP_TX_LOCK so takes never overwrite each other.
+    - Re-verifies foreground (hwnd, pid) + UIPI right before SendInput.
+    - Preserves original text across rapid deliveries and checks sequence number WHILE holding clipboard open.
+    """
+
+    def __init__(self, restore_delay_sec: float = 0.30):
+        self._restore_delay = restore_delay_sec
+        self._gen = 0
+        self._saved_orig_text: Optional[str] = None
+        self._restore_pending = False
+        self._self_elevated = is_process_elevated(os.getpid())
+
+    def check_safe_paste(self, target: WindowSnapshot) -> Tuple[bool, str]:
+        if not target.hwnd or not target.pid:
+            return False, "unknown_target"
+        cur_hwnd, cur_pid, _, _ = get_foreground_window_info()
+        if not cur_hwnd or cur_hwnd != target.hwnd or (cur_pid and cur_pid != target.pid):
+            return False, "window_switched"
+        if not self._self_elevated and is_process_elevated(cur_pid or target.pid):
+            return False, "uipi_elevated"
+        return True, "ok"
+
+    def deliver(self, text: str, target: WindowSnapshot) -> DeliveryResult:
+        formatted = format_text_for_app(text, target.app_name)
+        if not formatted:
+            return DeliveryResult(ok=False, pasted=False, kept_in_clipboard=False, reason="empty")
+
+        with _CLIP_TX_LOCK:
+            safe, reason = self.check_safe_paste(target)
+
+            # Capture original plain-text clipboard once across rapid consecutive deliveries;
+            # never clobber rich non-text formats silently unless actually pasting.
+            has_rich = _has_non_text_clipboard_format()
+            if safe and not self._restore_pending and not has_rich:
+                self._saved_orig_text = get_clipboard_text()
+            elif has_rich and not self._restore_pending:
+                self._saved_orig_text = None
+
+            if not safe:
+                if not set_clipboard_text(formatted):
+                    return DeliveryResult(ok=False, pasted=False, kept_in_clipboard=False, reason="clipboard_busy")
+                self._restore_pending = False
+                self._saved_orig_text = None
+                logger.info(f"[Deliver] Skipped auto-paste ({reason}); preserved in clipboard")
+                return DeliveryResult(
+                    ok=True, pasted=False, kept_in_clipboard=True, reason=reason, delivered_text=formatted
+                )
+
+            if not set_clipboard_text(formatted):
+                return DeliveryResult(ok=False, pasted=False, kept_in_clipboard=False, reason="clipboard_busy")
+
+            # Re-verify foreground identity right before SendInput!
+            safe_now, reason_now = self.check_safe_paste(target)
+            if not safe_now:
+                self._restore_pending = False
+                self._saved_orig_text = None
+                logger.info(f"[Deliver] Target changed before SendInput ({reason_now}); preserved in clipboard")
+                return DeliveryResult(
+                    ok=True, pasted=False, kept_in_clipboard=True, reason=reason_now, delivered_text=formatted
+                )
+
+            seq_after_set = int(_U32.GetClipboardSequenceNumber())
+            pasted_ok = _send_ctrl_v()
+            if not pasted_ok:
+                return DeliveryResult(
+                    ok=True, pasted=False, kept_in_clipboard=True, reason="sendinput_blocked", delivered_text=formatted
+                )
+
+            if self._saved_orig_text is not None and self._saved_orig_text != formatted:
+                self._gen += 1
+                my_gen = self._gen
+                orig_to_restore = self._saved_orig_text
+                self._restore_pending = True
+
+                def _restore_async() -> None:
+                    time.sleep(self._restore_delay)
+                    with _CLIP_TX_LOCK:
+                        if my_gen != self._gen:
+                            return
+                        self._restore_pending = False
+                        self._saved_orig_text = None
+                        # Verify sequence number WHILE holding clipboard open (zero TOCTOU race)
+                        if not _open_clipboard_retry():
+                            return
+                        try:
+                            if int(_U32.GetClipboardSequenceNumber()) == seq_after_set:
+                                _set_clipboard_text_unlocked(orig_to_restore)
+                        finally:
+                            _U32.CloseClipboard()
+
+                threading.Thread(target=_restore_async, daemon=True, name="vf-clip-restore").start()
+
+        return DeliveryResult(
+            ok=True, pasted=True, kept_in_clipboard=False, reason="ok", delivered_text=formatted
+        )
+
+
+# ==================== Windows HKCU Autostart ====================
+
+def set_windows_autostart(enabled: bool, app_pyw: Path) -> bool:
+    """Register or remove VoiceFlow under HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run."""
+    if os.name != "nt":
+        return False
+    try:
+        import winreg
+
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as k:
+            if enabled:
+                pythonw = Path(sys.executable).with_name("pythonw.exe")
+                if not pythonw.is_file():
+                    pythonw = Path(sys.executable)
+                cmd = f'"{pythonw}" "{app_pyw.resolve()}"'
+                winreg.SetValueEx(k, "VoiceFlow", 0, winreg.REG_SZ, cmd)
+            else:
+                try:
+                    winreg.DeleteValue(k, "VoiceFlow")
+                except FileNotFoundError:
+                    pass
+        return True
+    except Exception as e:
+        logger.warning(f"[Autostart] Failed to set autostart={enabled}: {e}")
+        return False

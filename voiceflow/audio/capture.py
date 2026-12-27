@@ -1,0 +1,298 @@
+# coding: utf-8
+"""Resident low-latency microphone capture: native 16kHz preferred, 27-tap stateful anti-aliasing FIR fallback."""
+
+from __future__ import annotations
+
+from collections import deque
+import math
+import queue
+import threading
+import time
+from typing import Callable, Optional
+
+import numpy as np
+import sounddevice as sd
+
+from voiceflow.logging_setup import logger
+
+
+class Downsample3xFIR:
+    """Stateful 27-tap Hamming-windowed Sinc low-pass FIR + 3x decimation (48kHz -> 16kHz)."""
+
+    def __init__(self, num_taps: int = 27, cutoff_ratio: float = 0.28):
+        # cutoff_ratio = 2 * f_c / f_s (0.28 -> f_c ≈ 6.72kHz @ 48kHz, safely below 8kHz Nyquist)
+        n = np.arange(num_taps, dtype=np.float64) - (num_taps - 1) / 2.0
+        h = np.sinc(cutoff_ratio * n) * np.hamming(num_taps)
+        h = (h / np.sum(h)).astype(np.float32)
+        self._kernel = h
+        self._state = np.zeros(num_taps - 1, dtype=np.float32)
+        self._phase = 0
+
+    def reset(self) -> None:
+        self._state.fill(0.0)
+        self._phase = 0
+
+    def process(self, chunk: np.ndarray) -> np.ndarray:
+        x = np.asarray(chunk, dtype=np.float32).reshape(-1)
+        if x.size == 0:
+            return x
+        padded = np.concatenate((self._state, x))
+        self._state = padded[-(len(self._kernel) - 1):].copy()
+        filtered = np.convolve(padded, self._kernel, mode="valid")
+        out = filtered[self._phase::3].astype(np.float32, copy=False)
+        self._phase = (3 - ((len(filtered) - self._phase) % 3)) % 3
+        return out
+
+
+class AudioCapture:
+    """
+    On-demand + short-idle warm-hold microphone capture with 300ms preroll ring buffer.
+    - Warms Windows WASAPI audio graph once at startup, then releases the mic immediately.
+    - Stays warm for idle_release_sec (default 30s) after each dictation for 0ms burst latency + preroll,
+      then closes automatically so Bluetooth headphones stay in A2DP stereo and taskbar mic icon turns off.
+    - Re-opens on demand in ~20ms after idle release.
+    """
+
+    def __init__(
+        self,
+        *,
+        device_name: str = "",
+        preroll_ms: int = 300,
+        idle_release_sec: float = 30.0,
+        on_level: Optional[Callable[[float], None]] = None,
+    ):
+        self._device_name = device_name
+        self._preroll_ms = max(100, min(800, int(preroll_ms)))
+        self._idle_release_sec = max(0.0, float(idle_release_sec))
+        self._on_level = on_level
+
+        self._stream: Optional[sd.InputStream] = None
+        self._sample_rate: int = 16000
+        self._fir = Downsample3xFIR()
+        self._lock = threading.Lock()
+        self._preroll: deque[np.ndarray] = deque(maxlen=max(2, self._preroll_ms // 50))
+        self._active_q: Optional["queue.Queue[Optional[np.ndarray]]"] = None
+        self._running = False
+        self._last_callback_at: float = 0.0
+        self._current_level: float = 0.0
+        self._idle_timer: Optional[threading.Timer] = None
+
+    @property
+    def current_level(self) -> float:
+        return self._current_level
+
+    @staticmethod
+    def list_input_devices() -> list[dict]:
+        """List deduplicated microphone input devices for Settings UI."""
+        seen: set[str] = set()
+        out: list[dict] = []
+        try:
+            default_in = int(sd.default.device[0])
+            for idx, dev in enumerate(sd.query_devices()):
+                if int(dev.get("max_input_channels", 0)) <= 0:
+                    continue
+                name = str(dev.get("name", "")).strip()
+                if not name or name.lower() in seen:
+                    continue
+                seen.add(name.lower())
+                out.append({"name": name, "is_default": idx == default_in})
+        except Exception:
+            pass
+        return out
+
+    @property
+    def sample_rate(self) -> int:
+        return self._sample_rate
+
+    @property
+    def is_running(self) -> bool:
+        if not self._running or self._stream is None:
+            return False
+        try:
+            return bool(self._stream.active)
+        except Exception:
+            return False
+
+    def is_healthy(self, max_stale_sec: float = 2.0) -> bool:
+        if not self.is_running:
+            return False
+        if self._last_callback_at <= 0.0:
+            return True
+        return (time.monotonic() - self._last_callback_at) <= max_stale_sec
+
+    def _resolve_device(self) -> Optional[int]:
+        if not self._device_name:
+            return None
+        needle = self._device_name.lower()
+        try:
+            for idx, dev in enumerate(sd.query_devices()):
+                if dev.get("max_input_channels", 0) > 0 and needle in str(dev.get("name", "")).lower():
+                    return idx
+        except Exception as e:
+            logger.warning(f"[AudioCapture] device lookup failed: {e}")
+        return None
+
+    def _on_stream_finished(self) -> None:
+        with self._lock:
+            if not self._running:
+                return
+            self._running = False
+            self._current_level = 0.0
+            self._preroll.clear()
+            if self._active_q is not None:
+                self._active_q.put_nowait(None)
+                self._active_q = None
+        logger.warning("[AudioCapture] Input stream finished unexpectedly (device disconnected?)")
+
+    def start(self) -> bool:
+        if self.is_healthy():
+            return True
+        self.stop()
+        dev_idx = self._resolve_device()
+        for rate in (16000, 48000):
+            try:
+                blocksize = int(rate * 0.05)  # 50ms frame
+                self._fir.reset()
+                self._last_callback_at = 0.0
+                stream = sd.InputStream(
+                    samplerate=rate,
+                    blocksize=blocksize,
+                    device=dev_idx,
+                    channels=1,
+                    dtype="float32",
+                    callback=self._callback,
+                    finished_callback=self._on_stream_finished,
+                )
+                stream.start()
+                self._stream = stream
+                self._sample_rate = rate
+                self._running = True
+                dev_info = sd.query_devices(dev_idx if dev_idx is not None else sd.default.device[0])
+                logger.info(
+                    f"[AudioCapture] Resident stream started: device='{dev_info.get('name', 'default')}', "
+                    f"rate={rate}Hz, block={blocksize}, preroll={self._preroll_ms}ms"
+                )
+                return True
+            except Exception as e:
+                logger.warning(f"[AudioCapture] Open stream at {rate}Hz failed: {e}")
+        logger.error("[AudioCapture] Failed to open microphone at both 16kHz and 48kHz")
+        return False
+
+    def _cancel_idle_timer_locked(self) -> None:
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+
+    def _schedule_idle_release_locked(self) -> None:
+        self._cancel_idle_timer_locked()
+        if self._idle_release_sec <= 0.0 or not self._running:
+            return
+        t = threading.Timer(self._idle_release_sec, self._release_if_idle)
+        t.daemon = True
+        self._idle_timer = t
+        t.start()
+
+    def _release_if_idle(self) -> None:
+        with self._lock:
+            self._idle_timer = None
+            if self._active_q is not None or not self._running:
+                return
+        logger.debug(f"[AudioCapture] Idle {self._idle_release_sec:.0f}s; releasing microphone")
+        self.stop()
+
+    def warmup(self) -> bool:
+        """Pre-warm Windows WASAPI graph once (~200ms) then immediately release mic so future opens take ~20ms."""
+        if self.start():
+            self.stop()
+            logger.info("[AudioCapture] Microphone warmed and released (on-demand + 30s warm-hold)")
+            return True
+        return False
+
+    def stop(self) -> None:
+        """Detach stream under lock, then stop/close outside lock to prevent PortAudio callback deadlock (B1-5)."""
+        with self._lock:
+            self._cancel_idle_timer_locked()
+            self._running = False
+            self._current_level = 0.0
+            self._preroll.clear()
+            if self._active_q is not None:
+                self._active_q.put_nowait(None)
+                self._active_q = None
+            stream = self._stream
+            self._stream = None
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
+
+    def reconfigure(self, *, device_name: str, preroll_ms: int) -> bool:
+        changed = (device_name != self._device_name) or (int(preroll_ms) != self._preroll_ms)
+        self._device_name = device_name
+        self._preroll_ms = max(100, min(800, int(preroll_ms)))
+        if changed:
+            was_running = self.is_running
+            self.stop()
+            with self._lock:
+                self._preroll = deque(maxlen=max(2, self._preroll_ms // 50))
+            return self.start() if was_running else True
+        return True
+
+    def begin_session(self) -> Optional["queue.Queue[Optional[np.ndarray]]"]:
+        """
+        Attach a fresh isolated queue and seed idle preroll.
+        Opens the microphone on demand (~20ms) when previously released for idle.
+        """
+        with self._lock:
+            self._cancel_idle_timer_locked()
+        if not self.is_healthy():
+            if not self.start():
+                return None
+
+        session_q: "queue.Queue[Optional[np.ndarray]]" = queue.Queue()
+        with self._lock:
+            if not self._running:
+                return None
+            for chunk in self._preroll:
+                session_q.put_nowait(chunk)
+            self._preroll.clear()
+            self._active_q = session_q
+        return session_q
+
+    def end_session(self, session_q: "queue.Queue[Optional[np.ndarray]]") -> None:
+        """Detach session queue, send EOF strictly serialized with _callback, and arm idle mic release."""
+        with self._lock:
+            if self._active_q is session_q:
+                self._active_q = None
+                self._preroll.clear()
+            session_q.put_nowait(None)
+            if self._active_q is None:
+                self._schedule_idle_release_locked()
+
+    def _callback(self, indata: np.ndarray, frames: int, time_info, status) -> None:
+        try:
+            self._last_callback_at = time.monotonic()
+            mono = indata[:, 0].copy() if indata.ndim > 1 else indata.reshape(-1).copy()
+            pcm16k = self._fir.process(mono) if self._sample_rate == 48000 else mono
+
+            level_cb = None
+            with self._lock:
+                target_q = self._active_q
+                if target_q is not None:
+                    target_q.put_nowait(pcm16k)
+                    level_cb = self._on_level
+                else:
+                    self._preroll.append(pcm16k)
+
+            if pcm16k.size > 0:
+                rms = float(np.sqrt(np.mean(pcm16k * pcm16k)))
+                level = min(1.0, math.sqrt(max(0.0, rms) * 14.0))
+                self._current_level = level
+                if level_cb is not None:
+                    try:
+                        level_cb(level)
+                    except Exception:
+                        pass
+        except Exception:
+            pass

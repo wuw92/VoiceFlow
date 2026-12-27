@@ -1,0 +1,24 @@
+# Python & virtualenvs
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Local secrets, temp files, runtime state, logs & user data
+.env
+.env.*
+*.tmp
+data/
+logs/
+
+# Downloaded binary models & llama.cpp runtime DLLs (managed by ModelManager)
+models/
+runtime/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.lnk
+.vscode/
+.idea/

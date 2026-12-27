@@ -1,11 +1,8 @@
 import time
-import json
-from pathlib import Path
 import numpy as np
-import onnxruntime as ort
 import sentencepiece as spm
 from typing import List
-from .audio import NumPyMelExtractor, load_audio
+from .audio import NumPyMelExtractor
 from .encoder import SenseVoiceEncoder
 from .decoder import SenseVoiceDecoder
 from ..ctc_hotword import HotwordRadar, ResultIntegrator
@@ -96,12 +93,6 @@ class SenseVoiceInference:
         # 3. 结果流式拼接 (基于 SequenceMatcher)
         # 如果只有一片结果，_merge_results 会直接返回原对象，保留完整耗时统计。
         return self._merge_results(all_results, overlap)
-
-    def transcribe(self, audio_file: str, lid="auto", itn=True, chunk_size=40, overlap=5, start_second=None, duration=None):
-        """运行完整转录流水线 (从文件加载音频)"""
-        audio = load_audio(audio_file, start_second=start_second, duration=duration)
-        return self.recognize(audio, lid=lid, itn=itn, chunk_size=chunk_size, overlap=overlap)
-
 
     def _recognize_lfr(self, lfr_feat: np.ndarray, lid="auto", itn=True, offset_sec=0.0, top_k=10):
         """

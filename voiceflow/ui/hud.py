@@ -24,7 +24,7 @@ from typing import Optional
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-from . import logger
+from voiceflow.logging_setup import logger
 
 
 # ==================== 字体加载与 2x 超采样渲染 ====================
@@ -853,5 +853,5 @@ class StatusHUD:
                     _user32.UnregisterClassW(cls_name, hinst)
                 except Exception:
                     pass
-            # Keep _wnd_proc strongly referenced until UnregisterClassW finishes (P1-25)
+            # Keep _wnd_proc strongly referenced until UnregisterClassW finishes
             _ = _wnd_proc

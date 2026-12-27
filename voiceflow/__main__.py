@@ -25,7 +25,7 @@ from voiceflow.ui.tray import TrayManager
 
 
 def _install_thread_excepthook() -> None:
-    """Never lose unhandled thread exceptions silently under windowless pythonw.exe (P0-02)."""
+    """Never lose unhandled thread exceptions silently under windowless pythonw.exe."""
     def _hook(args: threading.ExceptHookArgs) -> None:
         logger.error(
             f"[UnhandledThreadException] thread={getattr(args.thread, 'name', '?')}",

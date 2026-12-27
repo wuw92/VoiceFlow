@@ -17,6 +17,7 @@ from voiceflow import DATA_DIR
 from voiceflow.logging_setup import logger
 
 SETTINGS_PATH = DATA_DIR / "settings.json"
+SUPPORTED_ENGINES: Tuple[str, ...] = ("fun_asr_nano", "qwen3_asr", "sensevoice")
 _SAVE_LOCK = threading.Lock()
 _HW_CACHE_LOCK = threading.Lock()
 _HW_CACHE: Optional[Dict[str, Any]] = None
@@ -108,7 +109,7 @@ class AppConfig:
 
         a = raw.get("asr") if isinstance(raw.get("asr"), dict) else {}
         engine = str(a.get("engine", "fun_asr_nano")).lower()
-        if engine not in ("fun_asr_nano", "qwen3_asr", "sensevoice"):
+        if engine not in SUPPORTED_ENGINES:
             engine = "fun_asr_nano"
         auto_gpu, auto_idle = derive_engine_policy(engine)
         asr_cfg = AsrConfig(

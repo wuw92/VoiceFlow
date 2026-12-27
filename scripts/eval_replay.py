@@ -14,6 +14,7 @@ import numpy as np
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "4")
 
 from voiceflow.asr.engine import create_asr_engine
+from voiceflow.config import SUPPORTED_ENGINES
 from voiceflow.storage.eval_ring import DEFAULT_EVAL_DIR, EvalRingStore
 
 
@@ -26,7 +27,7 @@ def read_wav_f32(path: Path) -> np.ndarray:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Replay VoiceFlow eval_ring WAV samples against an ASR engine.")
-    parser.add_argument("--engine", default="fun_asr_nano", choices=["fun_asr_nano", "qwen3_asr", "sensevoice"])
+    parser.add_argument("--engine", default="fun_asr_nano", choices=list(SUPPORTED_ENGINES))
     parser.add_argument("--gpu", action="store_true")
     parser.add_argument("--dir", type=Path, default=DEFAULT_EVAL_DIR)
     parser.add_argument("--limit", type=int, default=20)

@@ -1,5 +1,5 @@
 # coding: utf-8
-"""Minimal AsrEngine protocol, Fun-ASR-Nano / SenseVoice adapters, and serial AsrWorker."""
+"""Minimal AsrEngine protocol, Fun-ASR-Nano / Qwen3-ASR / SenseVoice adapters, and serial AsrWorker."""
 
 from __future__ import annotations
 
@@ -82,9 +82,7 @@ class FunAsrNanoEngine:
             stream,
             context=context or None,
             language=mapped_lang,
-            verbose=False,
             temperature=0.0,
-            align_timestamps=False,
         )
         return (stream.result.text or "").strip()
 
@@ -465,7 +463,7 @@ class AsrWorker:
             self._engine = None
 
     def _handle_load(self, job: _LoadEngineJob) -> None:
-        """Load and validate replacement engine BEFORE releasing the working engine (fixes P1-16 & B1-1)."""
+        """Load and validate replacement engine before releasing the working engine."""
         self._loading_name = job.engine_name
         self._notify("loading", "正在加载模型")
         t0 = time.perf_counter()

@@ -192,7 +192,7 @@ class LexiconStore:
         with self._lock:
             res = self._phoneme.correct(text, k=10)
             phoneme_text = res.text
-            # Guard P1-07: reject fuzzy phoneme replacement if it alters any numeric/version sequence
+            # Reject fuzzy phoneme replacement if it alters any numeric/version sequence
             if _NUM_SEQ_RE.findall(phoneme_text) != _NUM_SEQ_RE.findall(text):
                 phoneme_text = text
             corrected = self._rules.substitute(phoneme_text)

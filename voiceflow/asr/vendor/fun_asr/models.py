@@ -1,8 +1,6 @@
 import os
-import time
-from pathlib import Path
 
-from . import llama
+from . import llama, logger
 from .encoder import AudioEncoder
 from .ctc_decoder import CTCDecoder
 from .utils import vprint, timer
@@ -37,9 +35,7 @@ class Models:
             vprint(f"✓ 模型加载完成 (耗时: {elapsed:.2f}s)", verbose)
             self._initialized = True
         except Exception as e:
-            vprint(f"✗ 初始化失败: {e}", verbose)
-            import traceback
-            traceback.print_exc()
+            logger.error(f"[FunASR] 初始化失败: {e}", exc_info=True)
             raise RuntimeError(f"模型初始化失败: {e}")
 
     def _load_models(self, verbose):
@@ -103,5 +99,5 @@ class Models:
             self.embedding_table = None
         self._initialized = False
         gc.collect()
-        print("[ASR] 资源已释放")
+        logger.debug("[FunASR] 资源已释放")
 

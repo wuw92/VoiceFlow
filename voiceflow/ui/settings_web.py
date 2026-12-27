@@ -603,7 +603,7 @@ class SettingsWebServer:
         return self._ctl.model_manager.get_model_rows(
             active_engine=self._ctl.asr.current_engine_name,
             loading_engine=self._ctl.asr.loading_engine_name,
-            failed_engine=self._ctl._asr_failed_engine,
+            failed_engine=self._ctl.asr_failed_engine,
             recommended_engine=hw["recommended_engine"],
         )
 

@@ -168,7 +168,6 @@ class QwenASREngine:
         result.t_generate = gen_time
         result.n_prefill = total_len
         result.n_generate = n_gen_tokens
-        result.n_generate = n_gen_tokens
         return result
 
     def _safe_decode(

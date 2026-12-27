@@ -231,6 +231,12 @@ class AudioCapture:
         self._idle_timer = t
         t.start()
 
+    def arm_idle_release(self) -> None:
+        """Schedule automatic idle mic release when no dictation session is attached."""
+        with self._lock:
+            if self._active_q is None:
+                self._schedule_idle_release_locked()
+
     def _release_if_idle(self) -> None:
         with self._lock:
             self._idle_timer = None
@@ -248,7 +254,7 @@ class AudioCapture:
         return False
 
     def stop(self) -> None:
-        """Detach stream under lock, then stop/close outside lock to prevent PortAudio callback deadlock (B1-5)."""
+        """Detach stream under lock, then stop/close outside lock to prevent PortAudio callback deadlock."""
         with self._lock:
             self._cancel_idle_timer_locked()
             self._running = False

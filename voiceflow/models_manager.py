@@ -16,7 +16,7 @@ import urllib.request
 import zipfile
 
 from voiceflow import MODELS_DIR, RUNTIME_DIR
-from voiceflow.config import detect_hardware
+from voiceflow.config import SUPPORTED_ENGINES, detect_hardware
 from voiceflow.logging_setup import logger
 
 # Official release asset registry (ordered mirrors: optional custom env -> official)
@@ -154,7 +154,7 @@ def _safe_extract_staged(
 ) -> None:
     """
     Safely extract into a temporary staging directory first, validate all required files exist
-    and are non-empty, then publish atomically into target_dir (fixes P1-18).
+    and are non-empty, then publish atomically into target_dir.
     """
     staging = target_dir.parent / f".staging_{target_dir.name}_{int(time.time() * 1000)}"
     if staging.exists():
@@ -245,7 +245,7 @@ def _download_with_resume(
                             on_progress(downloaded, expected_total)
 
             final_size = part_file.stat().st_size
-            # Strict completeness check (P1-18): never promote truncated responses!
+            # Strict completeness check: never promote truncated responses
             if expected_total > 0 and final_size != expected_total:
                 raise RuntimeError(f"Incomplete download: received {final_size} of {expected_total} bytes")
             if final_size < 1024:
@@ -374,7 +374,7 @@ class ModelManager:
             states = {k: v.to_dict() for k, v in self._states.items()}
 
         rows: List[Dict[str, Any]] = []
-        for mid in ("fun_asr_nano", "qwen3_asr", "sensevoice"):
+        for mid in SUPPORTED_ENGINES:
             spec = catalog[mid]
             deps = self.dependencies_for_engine(mid)
             missing = [d for d in deps if not self.is_installed(d)]
@@ -438,7 +438,7 @@ class ModelManager:
 
     def delete_model(self, model_id: str) -> bool:
         """Delete an inactive model's files while preserving shared Silero VAD and llama runtime."""
-        if model_id not in ("fun_asr_nano", "qwen3_asr", "sensevoice"):
+        if model_id not in SUPPORTED_ENGINES:
             return False
         spec = self._catalog().get(model_id)
         if spec is None or not spec.target_dir.is_dir():
@@ -569,7 +569,7 @@ class ModelManager:
         explicit = (model_id or "").strip().lower()
         cfg_file = settings_path if settings_path is not None else SETTINGS_PATH
         engine = explicit or (load_config(cfg_file).asr.engine if cfg_file.is_file() else hw.get("recommended_engine", "fun_asr_nano"))
-        if engine not in ("fun_asr_nano", "qwen3_asr", "sensevoice"):
+        if engine not in SUPPORTED_ENGINES:
             raise ValueError(f"Unknown model id: {engine!r}")
         backend = hw.get("recommended_llama_backend", "cpu")
         catalog = self._catalog(backend)

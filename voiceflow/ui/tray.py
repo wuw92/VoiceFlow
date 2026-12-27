@@ -1,5 +1,5 @@
 # coding: utf-8
-"""Minimal 3-item English system tray icon (avoids mixed-font CJK menu bugs on English Windows)."""
+"""Minimal English system tray icon (avoids mixed-font CJK menu issues on English Windows)."""
 
 from __future__ import annotations
 

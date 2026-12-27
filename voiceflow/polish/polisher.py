@@ -1,5 +1,5 @@
 # coding: utf-8
-"""Session-isolated SpeculativePolisher: 0.65s pause speculation + semantic blocks + Tier-0 + circuit breaker."""
+"""Session-isolated SpeculativePolisher: pause speculation + semantic blocks + Tier-0 bypass + safety guardrail."""
 
 from __future__ import annotations
 

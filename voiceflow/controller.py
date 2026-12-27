@@ -21,7 +21,7 @@ from voiceflow import MODELS_DIR
 from voiceflow.asr.engine import AsrChunkResult, AsrWorker, merge_transcript_segment
 from voiceflow.audio.capture import AudioCapture
 from voiceflow.audio.vad import VadSegmenter, create_vad
-from voiceflow.config import AppConfig, derive_engine_policy, load_config, merge_config_patch, save_config
+from voiceflow.config import AppConfig, SUPPORTED_ENGINES, derive_engine_policy, load_config, merge_config_patch, save_config
 from voiceflow.input.hotkey import HotkeyManager
 from voiceflow.lexicon.learner import PassiveCorrectionLearner
 from voiceflow.lexicon.store import LexiconStore, parse_hotword_primary
@@ -49,7 +49,7 @@ from voiceflow.ui.hud import StatusHUD
 
 @dataclass
 class _ProviderRef:
-    """Refcounted provider wrapper preventing premature close across overlapping config snapshots (B1-3)."""
+    """Refcounted provider wrapper preventing premature close across overlapping config snapshots."""
 
     provider: PolishProvider
     refcount: int = 0
@@ -122,7 +122,7 @@ class DictationController:
         initial_cfg = cfg or load_config()
         self._runtime = _RuntimeSnapshot(cfg=initial_cfg, provider_ref=None)
         self._provider_key: Optional[tuple] = None
-        # B1-1: Track actually loaded engine separately from requested/pending/failed engine
+        # Track actually loaded engine separately from requested/pending/failed engine
         self._asr_active_key: Optional[tuple] = None
         self._asr_pending_engine: str = ""
         self._asr_failed_engine: str = ""
@@ -174,6 +174,10 @@ class DictationController:
         with self._rt_lock:
             pref = self._runtime.provider_ref
             return pref.provider if pref is not None else None
+
+    @property
+    def asr_failed_engine(self) -> str:
+        return self._asr_failed_engine
 
     def _emit_status(self, state: str, text: str) -> None:
         if self._on_status:
@@ -251,7 +255,7 @@ class DictationController:
         idle_min: int = 0,
         persist_on_success: bool = False,
     ) -> None:
-        """Load replacement engine and update active state / persisted config ONLY upon success (B1-1)."""
+        """Load replacement engine and update active state / persisted config only upon success."""
         want_key = (engine_name, use_gpu)
 
         def _on_done(ok: bool, info: str) -> None:
@@ -293,7 +297,7 @@ class DictationController:
         - If installed -> load now and commit selection ONLY once loaded (keeps previous engine safe).
         - If missing   -> start missing-dependency download and auto-activate upon completion.
         """
-        if model_id not in ("fun_asr_nano", "qwen3_asr", "sensevoice"):
+        if model_id not in SUPPORTED_ENGINES:
             raise ValueError(f"Unsupported model: {model_id}")
         with self._config_op_lock:
             self._asr_pending_engine = model_id
@@ -660,7 +664,7 @@ class DictationController:
         reset_hotkey: bool = False,
     ) -> bool:
         """
-        Single idempotent terminal transition for every session (P0-02).
+        Single idempotent terminal transition for every session.
         Guarantees cleanup, HUD exit, watchdog cancellation, and runtime refcount release run exactly once.
         """
         with sess.lock:
@@ -732,8 +736,7 @@ class DictationController:
         if active:
             if not self._audio.start():
                 raise RuntimeError("无法打开麦克风，请检查设备或权限")
-            with self._audio._lock:
-                self._audio._schedule_idle_release_locked()
+            self._audio.arm_idle_release()
             return True
         if not self._has_active_sessions():
             self._audio.stop()
@@ -800,7 +803,7 @@ class DictationController:
                 polish_cancel=polish_cancel,
                 ephemeral_terms=list(initial_terms),
             )
-            # B1-2: Construct SessionPolisher ONLY when a PolishProvider is genuinely active!
+            # Construct SessionPolisher only when a PolishProvider is genuinely active
             if rt.provider_ref is not None:
                 sess.polisher = SessionPolisher(
                     rt.provider_ref.provider,
@@ -999,7 +1002,7 @@ class DictationController:
             self._finish_session(sess, hud_kind="error", hud_msg="听写失败，请重试")
 
     def _wait_for_delivery_turn(self, sess: DictationSession) -> bool:
-        """Coordinate delivery wait with watchdog timeout so completed takes are never dropped (B1-6)."""
+        """Coordinate delivery wait with watchdog timeout so completed takes are never dropped."""
         deadline = time.monotonic() + self._post_release_timeout + 5.0
         with self._delivery_cond:
             while not self._shutting_down.is_set() and not sess.cancel_event.is_set() and not sess.finalized:
@@ -1050,7 +1053,7 @@ class DictationController:
                 hud_kind, hud_msg = "cancelled", "未检测到语音"
                 return
 
-            # B1-2: When no polisher is active or Esc interrupted, deliver clean_disfluencies(full_lex) untouched!
+            # When no polisher is active or Esc interrupted, deliver clean_disfluencies(full_lex) untouched
             if sess.polisher is None:
                 final_text = clean_disfluencies(full_lex)
                 outcome_wait = 0.0
@@ -1085,7 +1088,7 @@ class DictationController:
             total_ms = round((time.perf_counter() - release_base) * 1000.0, 1)
 
             if not self._wait_for_delivery_turn(sess):
-                # B1-6: Always preserve completed text in history even if delivery timed out
+                # Always preserve completed text in history even if delivery timed out
                 if not self._shutting_down.is_set() and not sess.cancel_event.is_set():
                     self.history.add(HistoryItem(
                         take_id=sess.take_id, timestamp=time.time(), raw_text=sess.asr_raw,

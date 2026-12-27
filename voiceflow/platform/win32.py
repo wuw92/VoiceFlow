@@ -173,8 +173,8 @@ def get_foreground_window_info() -> Tuple[int, int, str, str]:
 class _UiaContextWorker:
     """
     Dedicated STA COM worker to read true caret/selection text via TextPattern.GetSelection().
-    Fixes P1-24: uses TextUnit_Character=0 (NOT TextUnit_Format=1), enforces request deadlines,
-    and verifies focused element belongs to target_pid so context never leaks across windows.
+    Uses TextUnit_Character=0, enforces request deadlines, and verifies the focused element
+    belongs to target_pid so context never leaks across windows.
     """
 
     def __init__(self):
@@ -460,7 +460,7 @@ def _send_ctrl_v() -> bool:
 
 class ClipboardPasteDeliverer:
     """
-    Serialized safe clipboard deliverer (fixes P1-23):
+    Serialized safe clipboard deliverer:
     - Fail-closed when target HWND is unknown (0).
     - Serializes concurrent deliveries with _CLIP_TX_LOCK so takes never overwrite each other.
     - Re-verifies foreground (hwnd, pid) + UIPI right before SendInput.

@@ -150,7 +150,7 @@ class EvalRingStore:
     def clear(self) -> int:
         removed = 0
         with self._lock:
-            # Bump generation so any in-flight or queued pre-clear samples are dropped (P1-26)
+            # Bump generation so any in-flight or queued pre-clear samples are dropped
             self._generation += 1
             if self.root_dir.is_dir():
                 for p in list(self.root_dir.glob("*.wav*")):

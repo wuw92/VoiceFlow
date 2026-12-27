@@ -95,36 +95,6 @@ class Timings:
     integrate: float = 0.0
     total: float = 0.0
 
-    def __iadd__(self, other: 'Timings') -> 'Timings':
-        self.encode += getattr(other, 'encode', 0.0)
-        self.ctc += getattr(other, 'ctc', 0.0)
-        self.radar += getattr(other, 'radar', 0.0)
-        self.prepare += getattr(other, 'prepare', 0.0)
-        self.inject += getattr(other, 'inject', 0.0)
-        self.llm_generate += getattr(other, 'llm_generate', 0.0)
-        self.align += getattr(other, 'align', 0.0)
-        self.integrate += getattr(other, 'integrate', 0.0)
-        return self
-
-
-@dataclass
-class TranscriptionResult:
-    """
-    完整的转录结果
-
-    Attributes:
-        text: 识别文本
-        segments: 带时间戳的分段列表
-        ctc_text: CTC 识别结果
-        hotwords: 检测到的热词列表
-        timings: 各阶段耗时统计
-    """
-    text: str = ""
-    segments: List[Dict[str, Any]] = field(default_factory=list)
-    ctc_text: str = ""
-    hotwords: List[str] = field(default_factory=list)
-    timings: Timings = field(default_factory=Timings)
-
 
 # ==================== 引擎配置相关 ====================
 
@@ -190,42 +160,7 @@ class CTCResult:
     score: float = 1.0
 
 
-# ==================== 统计信息相关 ====================
-
-@dataclass
-class Statistics:
-    """
-    推理统计信息
-
-    Attributes:
-        audio_duration: 音频时长（秒）
-        n_input_tokens: 输入 token 数
-        n_prefix_tokens: Prefix token 数
-        n_audio_tokens: Audio embedding token 数
-        n_suffix_tokens: Suffix token 数
-        n_generated_tokens: 生成 token 数
-        tps_in: 输入 tokens/s
-        tps_out: 输出 tokens/s
-    """
-    audio_duration: float = 0.0
-    n_input_tokens: int = 0
-    n_prefix_tokens: int = 0
-    n_audio_tokens: int = 0
-    n_suffix_tokens: int = 0
-    n_generated_tokens: int = 0
-    tps_in: float = 0.0
-    tps_out: float = 0.0
-
-    def __str__(self) -> str:
-        """格式化输出统计信息"""
-        return (
-            f"  音频长度: {self.audio_duration:6.2f}s\n"
-            f"  Decoder输入: {self.tps_in:6.0f} tokens/s "
-            f"(总: {self.n_input_tokens}, prefix:{self.n_prefix_tokens}, "
-            f"audio:{self.n_audio_tokens}, suffix:{self.n_suffix_tokens})\n"
-            f"  Decoder输出: {self.tps_out:6.0f} tokens/s (总: {self.n_generated_tokens})"
-        )
-
+# ==================== 解码结果相关 ====================
 
 @dataclass
 class DecodeResult:
@@ -276,22 +211,11 @@ class LLMDecodeResult:
 # ==================== 导出列表 ====================
 
 __all__ = [
-    # 识别结果
     'RecognitionResult',
     'RecognitionStream',
-    'TranscriptionResult',
     'DecodeResult',
     'LLMDecodeResult',
-
-    # 配置
     'ASREngineConfig',
-
-    # 计时
     'Timings',
-
-    # CTC
     'CTCResult',
-
-    # 统计
-    'Statistics',
 ]

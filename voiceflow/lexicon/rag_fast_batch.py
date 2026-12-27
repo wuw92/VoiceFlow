@@ -1,15 +1,9 @@
 # coding: utf-8
-"""
-RapidFuzz 全局批量加速版 FastRAG (掩码剥离版)
-
-与 rag_fast.py 接口一致（FastRAG 类），利用 rapidfuzz.process.extract
-在 C++ 层一次性对所有热词进行滑动匹配，彻底干掉倒排索引、锚点扫描以及 Python 层的匹配循环。
-并在匹配成功的候选上使用掩码剥离机制支持多位置匹配召回。
-"""
+"""RapidFuzz 批量音素粗筛检索器（纯 Python 整数编码 + C++ 滑动匹配与掩码剥离）。"""
 from typing import List, Dict, Tuple
 import time
-from . import logger
 
+from voiceflow.logging_setup import logger
 from .algo_phoneme import Phoneme
 import rapidfuzz.fuzz as _fuzz
 import rapidfuzz.distance.OSA as _OSA
@@ -17,7 +11,7 @@ import rapidfuzz.process as _process
 
 
 class PhonemeEncoder:
-    """轻量纯 Python 音素整数编码器（脱离 rag_fast，避免客户端加载 numba/LLVM）。"""
+    """轻量纯 Python 音素整数编码器。"""
 
     def __init__(self):
         self._str_to_int: Dict[str, int] = {}
@@ -136,46 +130,3 @@ class FastRAG:
         )
 
         return results if top_k <= 0 else results[:top_k]
-
-
-# =============================================================================
-# 测试
-# =============================================================================
-
-if __name__ == "__main__":
-    import random
-    from .algo_phoneme import get_phoneme_seq
-    import logging
-
-    logging.basicConfig(level=logging.INFO)
-
-    print(f"\n=== RapidFuzz 全局批量加速 RAG 测试 (Batch版) ===")
-
-    chinese_chars = '的一是不了在人有我他这个们中来上大为和国地到以说时要就出会可也你对生能而子那得于着下自之年过发后作里如等'
-
-    print("\n生成 10000 个热词...")
-    hotwords = {}
-    for i in range(10000):
-        length = random.randint(2, 4)
-        word = ''.join(random.choice(chinese_chars) for _ in range(length))
-        phonemes = get_phoneme_seq(word)
-        hotwords[word] = [phonemes]
-
-    print("构建索引...")
-    start = time.time()
-    rag = FastRAG(threshold=0.6)
-    rag.add_hotwords(hotwords)
-    print(f"  索引构建耗时: {time.time() - start:.3f}s")
-
-    input_text = ''.join(random.choice(chinese_chars) for _ in range(100))
-    input_phonemes = get_phoneme_seq(input_text)
-    print(f"\n输入: {input_text[:50]}... ({len(input_text)}字, {len(input_phonemes)}音素)")
-
-    print("\n测试检索性能...")
-    start = time.time()
-    results = rag.search(input_phonemes, top_k=10)
-    elapsed = time.time() - start
-
-    print(f"  检索耗时: {elapsed*1000:.1f}ms")
-    print(f"  热词总数: {rag.hotword_count}")
-    print(f"  结果: {results[:5]}")

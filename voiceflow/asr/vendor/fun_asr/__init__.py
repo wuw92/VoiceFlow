@@ -1,4 +1,3 @@
-from .. import logger, console
+from .. import logger
 from voiceflow.asr import llama_runtime as llama
-
-__all__ = ["logger", "console", "llama"]
+__all__ = ["logger", "llama"]

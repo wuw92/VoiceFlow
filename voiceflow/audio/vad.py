@@ -1,5 +1,5 @@
 # coding: utf-8
-"""Silero VAD ONNX semantic chunker (preserves tail speech on 14s pause cut and zero-overlap pauses)."""
+"""Silero VAD ONNX semantic chunker (preserves tail speech on max-duration interior pause cuts and zero-overlap pauses)."""
 
 from __future__ import annotations
 

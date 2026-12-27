@@ -182,7 +182,7 @@ class HotkeyManager:
         self._is_busy_for_esc = is_busy_for_esc
 
         self._lock = threading.Lock()
-        # Single FIFO worker strictly preserves start -> stop -> cancel order (P1-11)
+        # Single FIFO worker strictly preserves start -> stop -> cancel order
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vf-hk-fifo")
         self._sm = HotkeyStateMachine(mode=cfg.mode, hold_threshold_sec=cfg.hold_threshold_sec)
         self._kb_listener: Optional[keyboard.Listener] = None

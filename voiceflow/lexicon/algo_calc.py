@@ -5,7 +5,6 @@ RAG 核心算法模块
 提供基于音素的模糊编辑距离计算功能。
 """
 from typing import List, Tuple
-from .algo_phoneme import Phoneme
 
 # 相似音素集合（模糊匹配权重 0.5）
 SIMILAR_PHONEMES = [
@@ -67,88 +66,6 @@ def lcs_length(s1: str, s2: str) -> int:
         prev, curr = curr, prev
 
     return prev[n]
-
-
-def get_phoneme_cost(p1: Phoneme, p2: Phoneme) -> float:
-    """
-    计算音素匹配代价（基于 Phoneme 对象的语言属性）
-
-    返回值范围: 0.0 (完全匹配) ~ 1.0 (完全不匹配)
-    """
-    if p1.lang != p2.lang:
-        return 1.0
-
-    if p1.value == p2.value:
-        return 0.0
-
-    if p1.lang == 'zh' and _is_similar_phoneme(p1.value, p2.value):
-        return 0.5
-
-    if p1.lang == 'en':
-        lcs_len = lcs_length(p1.value, p2.value)
-        max_len = max(len(p1.value), len(p2.value))
-        return 1.0 - (lcs_len / max_len)
-
-    return 1.0
-
-
-def find_best_match(main_seq: List[Phoneme], sub_seq: List[Phoneme]) -> Tuple[float, int, int]:
-    """寻找最佳模糊匹配位置（基于 Phoneme 对象，限制只能从字边界开始）"""
-    n = len(sub_seq)
-    m = len(main_seq)
-    if n == 0:
-        return 0.0, 0, 0
-    if m == 0:
-        return 0.0, 0, 0
-
-    valid_starts = [j for j in range(m) if main_seq[j].is_word_start]
-
-    dp = [[0.0] * (m + 1) for _ in range(n + 1)]
-
-    for j in range(m + 1):
-        if j in valid_starts:
-            dp[0][j] = 0.0
-        else:
-            dp[0][j] = float('inf')
-
-    for i in range(1, n + 1):
-        dp[i][0] = dp[i-1][0] + 1.0
-
-    for i in range(1, n + 1):
-        for j in range(1, m + 1):
-            cost = get_phoneme_cost(sub_seq[i-1], main_seq[j-1])
-            dp[i][j] = min(
-                dp[i-1][j] + 1.0,
-                dp[i][j-1] + 1.0,
-                dp[i-1][j-1] + cost
-            )
-
-    min_dist = float('inf')
-    end_pos = 0
-    best_start = 0
-
-    for j in range(1, m + 1):
-        if dp[n][j] < min_dist:
-            curr_i, curr_j = n, j
-            while curr_i > 0:
-                cost = get_phoneme_cost(sub_seq[curr_i-1], main_seq[curr_j-1])
-                if curr_j > 0 and abs(dp[curr_i][curr_j] - (dp[curr_i-1][curr_j-1] + cost)) < 1e-9:
-                    curr_i -= 1
-                    curr_j -= 1
-                elif abs(dp[curr_i][curr_j] - (dp[curr_i-1][curr_j] + 1.0)) < 1e-9:
-                    curr_i -= 1
-                elif curr_j > 0 and abs(dp[curr_i][curr_j] - (dp[curr_i][curr_j-1] + 1.0)) < 1e-9:
-                    curr_j -= 1
-                else:
-                    curr_i -= 1
-
-            if curr_j in valid_starts:
-                min_dist = dp[n][j]
-                end_pos = j
-                best_start = curr_j
-
-    score = 1.0 - (min_dist / n)
-    return score, best_start, end_pos
 
 
 def fuzzy_substring_search_constrained(hw_info: List[Tuple], input_info: List[Tuple], threshold: float = 0.6) -> List[Tuple[float, int, int]]:

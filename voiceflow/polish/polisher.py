@@ -96,7 +96,7 @@ class SessionPolisher:
         self._pending_parts: List[str] = []
         self._pending_candidates: List[str] = []
         self._block_futures: List[Tuple[str, Future[Tuple[str, str]]]] = []
-        self._completed_blocks: List[str] = []
+        self._completed_blocks: dict[int, str] = {}
         self._last_raw_tail: str = ""
         self._version = 0
         self._spec_timer: Optional[threading.Timer] = None
@@ -162,6 +162,7 @@ class SessionPolisher:
         has_prior_block: bool,
         local_cancel: Optional[threading.Event] = None,
         emit_live_hud: bool = False,
+        block_idx: Optional[int] = None,
     ) -> Tuple[str, str]:
         inline = self._should_bypass_inline(raw_block, has_prior_block=has_prior_block)
         if inline is not None:
@@ -199,8 +200,10 @@ class SessionPolisher:
             logger.warning(f"[Polisher] Safety guardrail fallback ({reason})")
         if emit_live_hud and self._on_polished_update and final_txt and not self._cancel.is_set():
             with self._lock:
-                self._completed_blocks.append(final_txt)
-                live_preview = stitch_polished_blocks(self._completed_blocks)
+                idx = block_idx if block_idx is not None else len(self._completed_blocks)
+                self._completed_blocks[idx] = final_txt
+                ordered = [self._completed_blocks[k] for k in sorted(self._completed_blocks)]
+                live_preview = stitch_polished_blocks(ordered)
             try:
                 self._on_polished_update(live_preview)
             except Exception:
@@ -211,23 +214,31 @@ class SessionPolisher:
         raw_block = stitch_polished_blocks(self._pending_parts)
         cands = list(self._pending_candidates)
         prev_tail = self._last_raw_tail
-        has_prior = len(self._block_futures) > 0
+        block_idx = len(self._block_futures)
+        has_prior = block_idx > 0
         self._last_raw_tail = raw_block[-32:]
         self._pending_parts.clear()
         self._pending_candidates.clear()
         self._cancel_spec_locked()
         inline = self._should_bypass_inline(raw_block, has_prior_block=has_prior)
         if inline is not None:
+            if inline[0]:
+                self._completed_blocks[block_idx] = inline[0]
             f: Future[Tuple[str, str]] = Future()
             f.set_result(inline)
             self._block_futures.append((raw_block, f))
             return
         try:
-            fut = self._exec.submit(self._run_polish_block, raw_block, cands, prev_tail, has_prior, None, True)
+            fut = self._exec.submit(
+                self._run_polish_block, raw_block, cands, prev_tail, has_prior, None, True, block_idx
+            )
             self._block_futures.append((raw_block, fut))
         except RuntimeError:
+            cleaned = clean_disfluencies(raw_block)
+            if cleaned:
+                self._completed_blocks[block_idx] = cleaned
             f = Future()
-            f.set_result((clean_disfluencies(raw_block), "bypass"))
+            f.set_result((cleaned, "bypass"))
             self._block_futures.append((raw_block, f))
 
     def _trigger_speculative(self, expected_ver: int) -> None:

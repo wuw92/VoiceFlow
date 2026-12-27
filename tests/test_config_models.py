@@ -16,10 +16,7 @@ from voiceflow.config import AppConfig, derive_engine_policy, load_config, merge
 from voiceflow.models_manager import ModelManager, build_asset_catalog
 from voiceflow.platform.win32 import (
     NamedEventListener,
-    WindowSnapshot,
-    extract_asr_context_terms,
     format_text_for_app,
-    is_process_elevated,
     set_windows_autostart,
     signal_named_event,
 )
@@ -86,9 +83,7 @@ def test_config_persistence_presets_and_vulkan_catalog(tmp_path):
 
 def test_win32_helpers_and_eval_ring_eviction(tmp_path):
     assert format_text_for_app("git status\n&& git diff", "wt.exe") == "git status && git diff"
-    snap = WindowSnapshot(window_title="VoiceFlow - FastAPI PR #42", cursor_context="editing OpenAICompatProvider")
-    terms = extract_asr_context_terms(snap)
-    assert "FastAPI" in terms and "OpenAICompatProvider" in terms
+    assert format_text_for_app("hello\r\n", "wechat.exe") == "hello"
 
     # EvalRingStore automatic cap eviction (max_items=5, push 7 -> keep 5 latest WAVs)
     ring = EvalRingStore(tmp_path / "eval", enabled=True, max_items=5)

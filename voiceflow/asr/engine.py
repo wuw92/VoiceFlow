@@ -61,6 +61,7 @@ class FunAsrNanoEngine:
             decoder_gguf_path=str(model_dir / "Fun-ASR-Nano-Decoder.q5_k.gguf"),
             tokens_path=str(model_dir / "tokens.txt"),
             onnx_provider="CPU",
+            dml_pad_to=0,
             llm_use_gpu=bool(use_gpu),
             n_threads=min(6, phys),
             n_threads_batch=phys,
@@ -77,7 +78,14 @@ class FunAsrNanoEngine:
         stream.accept_waveform(16000, samples.astype(np.float32, copy=False))
         mapped_lang = _FUN_ASR_LANG.get((language or "auto").lower())
         # Deterministic greedy decoding (temperature=0.0): ~10-15% faster & zero sampling drift
-        self._pipeline.decode_stream(stream, context=context or None, language=mapped_lang, temperature=0.0)
+        self._pipeline.decode_stream(
+            stream,
+            context=context or None,
+            language=mapped_lang,
+            verbose=False,
+            temperature=0.0,
+            align_timestamps=False,
+        )
         return (stream.result.text or "").strip()
 
     def update_hotwords(self, words: List[str]) -> None:

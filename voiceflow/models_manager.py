@@ -12,7 +12,6 @@ import sys
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
-import urllib.error
 import urllib.request
 import zipfile
 
@@ -40,7 +39,7 @@ class AssetSpec:
     id: str
     title: str
     description: str
-    kind: str  # "runtime" | "vad" | "asr" | "polish"
+    kind: str  # "runtime" | "vad" | "asr"
     target_dir: Path
     required_files: tuple[str, ...]
     approx_mb: int
@@ -450,7 +449,7 @@ class ModelManager:
                 return False
             self._states.pop(model_id, None)
         shutil.rmtree(spec.target_dir, ignore_errors=True)
-        return True
+        return not spec.target_dir.exists()
 
     def start_download(self, asset_ids: List[str], backend: Optional[str] = None) -> bool:
         """Start background download; marks subsequent items as 'queued' until actually downloading."""

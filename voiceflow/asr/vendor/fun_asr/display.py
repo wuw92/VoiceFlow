@@ -16,10 +16,12 @@ class DisplayReporter:
         self.verbose = verbose
         self.message_queue = queue.Queue()
         self.stop_event = threading.Event()
-        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread: Optional[threading.Thread] = None
         self.current_segment = (0, 0) # (idx, total)
         self.skip_technical = False    # 新增：是否跳过中间技术日志
-        self.thread.start()
+        if self.verbose:
+            self.thread = threading.Thread(target=self._run, daemon=True)
+            self.thread.start()
 
     def print(self, message: str, force: bool = False):
         """发送普通打印消息"""
@@ -70,7 +72,7 @@ class DisplayReporter:
 
     def stop(self):
         """停止显示线程"""
-        if self.thread.is_alive():
+        if self.thread is not None and self.thread.is_alive():
             self.stop_event.set()
             self.thread.join(timeout=1.0)
             # 确保最后刷一次屏幕

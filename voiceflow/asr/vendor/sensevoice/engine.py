@@ -8,8 +8,7 @@ from typing import List
 from .audio import NumPyMelExtractor, load_audio
 from .encoder import SenseVoiceEncoder
 from .decoder import SenseVoiceDecoder
-from .integrator import ResultIntegrator
-from .radar import HotwordRadar
+from ..ctc_hotword import HotwordRadar, ResultIntegrator
 from .schema import ASREngineConfig, TranscriptionResult, Timings, RecognitionResult
 
 class SenseVoiceInference:

@@ -37,7 +37,8 @@ class InferencePipeline:
         temperature: float = 0.3,
         top_p: float = 1.0,
         top_k: int = 50,
-        timestamp_offset: float = -0.24
+        timestamp_offset: float = -0.24,
+        align_timestamps: bool = True,
     ) -> DecodeResult:
         
         reporter = reporter or _SILENT_REPORTER
@@ -87,31 +88,35 @@ class InferencePipeline:
         current_temp = temperature
         for retry_idx in range(7):
             if retry_idx > 0:
-                print(f"\033[0G[!] 解码有误，熔断重试 (温度设为 {current_temp:.1f}, retry: {retry_idx})")
+                logger.warning(f"[FunASR] 解码熔断重试 ({retry_idx}/6, temp={current_temp:.1f})")
             llm_res = self.llm_decoder.decode(
                 full_embd, n_input_tokens, self.models.config.n_predict, 
                 stream_output=verbose, reporter=reporter,
                 temperature=current_temp, top_p=top_p, top_k=top_k
             )
             if not llm_res.is_aborted: break    # 正常解码就跳出循环
-            llm_res.text += "====解码有误，强制熔断===="
             current_temp += 0.3
+        if llm_res.is_aborted:
+            raise RuntimeError("Fun-ASR decoder repetition-loop abort")
         text = llm_res.text.strip()
         timings.inject = llm_res.t_inject
         timings.llm_generate = llm_res.t_gen
         
         if reporter: reporter.print("\n" + "=" * 70)
 
-        # 6. Timestamp Alignment
-        reporter.print("\n[6] 时间戳对齐")
-        aligned, timings.align = timer(CTCAligner.align, ctc_results, text, timestamp_offset=timestamp_offset)
-        tokens = [seg[0] for seg in aligned]
-        timestamps = [seg[1] for seg in aligned]
+        # 6. Timestamp Alignment (skipped when live dictation only needs text)
+        if align_timestamps:
+            reporter.print("\n[6] 时间戳对齐")
+            aligned, timings.align = timer(CTCAligner.align, ctc_results, text, timestamp_offset=timestamp_offset)
+            tokens = [seg[0] for seg in aligned]
+            timestamps = [seg[1] for seg in aligned]
 
-        reporter.print(f"    对齐耗时: {timings.align*1000:.2f}ms")
-        preview = " ".join([f"{r[0]}({r[1]:.2f}s)" for r in aligned[:10]])
-        if len(aligned) > 10: preview += " ..."
-        reporter.print(f"    结果预览: {preview}")
+            reporter.print(f"    对齐耗时: {timings.align*1000:.2f}ms")
+            preview = " ".join([f"{r[0]}({r[1]:.2f}s)" for r in aligned[:10]])
+            if len(aligned) > 10: preview += " ..."
+            reporter.print(f"    结果预览: {preview}")
+        else:
+            aligned, tokens, timestamps = [], [], []
 
         # Set stream result
         stream.set_result(text=text, timestamps=timestamps, tokens=tokens)

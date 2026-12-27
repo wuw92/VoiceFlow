@@ -315,37 +315,6 @@ def enrich_snapshot_with_uia(snap: WindowSnapshot, *, timeout: float = 0.16) -> 
     )
 
 
-def capture_window_snapshot(*, read_cursor_context: bool = True) -> WindowSnapshot:
-    snap = capture_window_identity_fast()
-    if read_cursor_context:
-        return enrich_snapshot_with_uia(snap)
-    return snap
-
-
-_TERM_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_.\-/]{2,28}\b")
-_STOP_TERMS = {
-    "the", "and", "for", "with", "that", "this", "from", "have", "not", "are", "was", "were",
-    "com", "org", "net", "exe", "txt", "http", "https", "www", "windows", "microsoft",
-}
-
-
-def extract_asr_context_terms(snapshot: WindowSnapshot, max_terms: int = 12) -> str:
-    """Extract technical/English identifiers from window title and caret context for ASR bias."""
-    src = f"{snapshot.window_title} {snapshot.cursor_context}"
-    seen: set[str] = set()
-    terms: List[str] = []
-    for m in _TERM_RE.finditer(src):
-        tok = m.group(0).strip(".-_/")
-        low = tok.lower()
-        if len(tok) < 3 or low in _STOP_TERMS or low in seen:
-            continue
-        seen.add(low)
-        terms.append(tok)
-        if len(terms) >= max_terms:
-            break
-    return " ".join(terms)
-
-
 def format_text_for_app(text: str, app_name: str) -> str:
     """Scene-aware layout adjustment (terminals single-line, chat apps trim trailing newlines)."""
     if not text:

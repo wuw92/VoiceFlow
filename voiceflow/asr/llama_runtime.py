@@ -8,13 +8,10 @@ import ctypes
 import codecs
 import struct
 import time
-from collections import deque, Counter
 import numpy as np
-import gguf
 from gguf.constants import GGML_QUANT_SIZES, GGMLQuantizationType
-from typing import List, Union, Set, Optional
+from typing import List, Union, Optional
 from pathlib import Path
-from os.path import relpath
 from voiceflow import RUNTIME_DIR
 from voiceflow.logging_setup import logger
 
@@ -519,9 +516,6 @@ class LlamaModel:
         """(Native) 单个 Token 转字符串 Piece"""
         return self.token_to_bytes(token_id).decode('utf-8', errors='replace')
 
-    def token_bos(self) -> int:
-        return llama_vocab_bos(self.vocab)
-
     def token_eos(self) -> int:
         return llama_vocab_eos(self.vocab)
         
@@ -679,15 +673,6 @@ class LlamaBatch:
         if hasattr(self, 'struct'):
             llama_batch_free(self.struct)
 
-def get_one_batch(token_id: int):
-    """
-    用于单 Token 生成的 Batch 构造，并将底层 ctypes 数组绑定到返回对象以保活。
-    """
-    token_arr = (llama_token * 1)(int(token_id))
-    batch = llama_batch_get_one(token_arr, 1)
-    batch._keepalive = token_arr
-    return batch
-
 class LlamaSampler:
     """采样器的面向对象封装"""
     def __init__(
@@ -835,13 +820,27 @@ class ASRStreamDecoder:
 
 
 class LlamaEmbeddingTable:
-    """动态反量化 Embedding 表，支持 table[ids] 语法"""
-    def __init__(self, raw_data, qtype):
+    """动态反量化 Embedding 表，支持 table[ids] 语法与显式关闭 memmap 句柄"""
+    def __init__(self, raw_data, qtype, memmap=None):
         self.raw_data = raw_data
         self.qtype = qtype
-        
+        self._memmap = memmap
+
+    def close(self):
+        self.raw_data = None
+        mm = self._memmap
+        self._memmap = None
+        if mm is not None and getattr(mm, "_mmap", None) is not None:
+            try:
+                mm._mmap.close()
+            except Exception:
+                pass
+
+    def __del__(self):
+        self.close()
+
     def __len__(self):
-        return self.raw_data.shape[0]
+        return self.raw_data.shape[0] if self.raw_data is not None else 0
 
     def __getitem__(self, tokens):
         from gguf.quants import dequantize
@@ -947,6 +946,11 @@ def get_token_embeddings_gguf(model_path, target_tensor="token_embd.weight"):
     data_offset = offs
     
     if target_shape is None:
+        if getattr(mm, "_mmap", None) is not None:
+            try:
+                mm._mmap.close()
+            except Exception:
+                pass
         logger.error(f"无法在 {model_path} 中找到 {target_tensor}")
         return None
         
@@ -982,7 +986,7 @@ def get_token_embeddings_gguf(model_path, target_tensor="token_embd.weight"):
     logger.info(f"--- [QwenASR] 已极速载入 Embedding 视图 ({total_time*1000:.1f}ms) ---")
     logger.info(f"    - 量化格式: {qtype.name} ({n_embd} dims, {vocab_size} tokens)")
     
-    return LlamaEmbeddingTable(raw_data, qtype)
+    return LlamaEmbeddingTable(raw_data, qtype, memmap=mm)
 
 
 

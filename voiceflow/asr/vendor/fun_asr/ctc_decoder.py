@@ -7,9 +7,8 @@ from pathlib import Path
 from dataclasses import dataclass
 from typing import List, Tuple, Dict, Any, Optional
 from . import logger
-from .hotword.hot_phoneme import PhonemeCorrector
-from .radar import HotwordRadar
-from .integrator import ResultIntegrator
+from ..ctc_hotword import HotwordRadar, ResultIntegrator
+from voiceflow.lexicon.hot_phoneme import PhonemeCorrector
 
 @dataclass
 class Token:
@@ -66,9 +65,9 @@ class CTCDecoder:
         
         # 音素热词、CTC热词
         self.corrector = PhonemeCorrector(threshold=1.0, similar_threshold=similar_threshold)
-        self.radar = HotwordRadar([], self.tokenizer)
-        self.integrator = ResultIntegrator()
-        self.update_hotwords(hotwords)
+        self.radar = HotwordRadar([], self.tokenizer, time_key="timestamp")
+        self.integrator = ResultIntegrator(time_key="timestamp")
+        self.update_hotwords(hotwords or [])
         
         self._initialize_session()
         self.warmup()
@@ -121,11 +120,12 @@ class CTCDecoder:
         if self.blank_id is None:
             self.blank_id = max(self.id2token.keys()) if self.id2token else 0
             
-    def update_hotwords(self, hotwords: List[str]):
+    def update_hotwords(self, hotwords: Optional[List[str]]):
         """动态更新热词列表"""
-        self.corrector.update_hotwords(hotwords)
-        self.radar.update_hotwords(hotwords)
-        logger.info(f"[CTC] 热词已更新 (热词数: {len(hotwords)})")
+        words = list(hotwords or [])
+        self.corrector.update_hotwords("\n".join(words))
+        self.radar.update_hotwords(words)
+        logger.info(f"[CTC] 热词已更新 (热词数: {len(words)})")
 
     def warmup(self):
         if self.dml_pad_to <= 0:
@@ -226,7 +226,7 @@ class CTCDecoder:
         """阶段 5: 拼音纠错，返回 (纠错后文本, 额外发现的热词列表)"""
         res = self.corrector.correct(text, k=max_hotwords)
         candidates = set()
-        for _, hw, _ in res.matchs: candidates.add(hw)
+        for _, hw, _ in res.matches: candidates.add(hw)
         for _, hw, _ in res.similars: candidates.add(hw)
         return res.text, list(candidates)
 

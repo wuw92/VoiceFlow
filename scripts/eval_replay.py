@@ -1,5 +1,5 @@
 # coding: utf-8
-"""Offline WAV replay benchmark against data/eval_ring/ samples."""
+"""Offline WAV replay benchmark against %LOCALAPPDATA%\\VoiceFlow\\eval_ring\\ samples."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ def read_wav_f32(path: Path) -> np.ndarray:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Replay VoiceFlow eval_ring WAV samples against an ASR engine.")
-    parser.add_argument("--engine", default="fun_asr_nano", choices=["fun_asr_nano", "sensevoice"])
+    parser.add_argument("--engine", default="fun_asr_nano", choices=["fun_asr_nano", "qwen3_asr", "sensevoice"])
     parser.add_argument("--gpu", action="store_true")
     parser.add_argument("--dir", type=Path, default=DEFAULT_EVAL_DIR)
     parser.add_argument("--limit", type=int, default=20)
@@ -41,6 +41,7 @@ def main() -> None:
 
     print(f"Loading engine={args.engine} (gpu={args.gpu})...")
     eng = create_asr_engine(args.engine, use_gpu=args.gpu)
+    processed = 0
     total_dur = 0.0
     total_ms = 0.0
     try:
@@ -53,6 +54,7 @@ def main() -> None:
             t0 = time.perf_counter()
             out = eng.transcribe(pcm, context=e.get("context", ""))
             ms = (time.perf_counter() - t0) * 1000.0
+            processed += 1
             total_dur += dur
             total_ms += ms
             print(f"[{i:02d}] {dur:4.1f}s | {ms:6.0f}ms | prev={e.get('asr_raw', '')!r} -> new={out!r}")
@@ -60,7 +62,7 @@ def main() -> None:
         eng.close()
 
     if total_dur > 0:
-        print(f"\nSummary: {len(entries)} samples, audio={total_dur:.1f}s, infer={total_ms/1000:.2f}s, RTF={(total_ms/1000)/total_dur:.3f}")
+        print(f"\nSummary: {processed} samples, audio={total_dur:.1f}s, infer={total_ms/1000:.2f}s, RTF={(total_ms/1000)/total_dur:.3f}")
 
 
 if __name__ == "__main__":

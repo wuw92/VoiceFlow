@@ -299,7 +299,6 @@ class DictationController:
             self._asr_pending_engine = model_id
             self._asr_failed_engine = ""
             if self.model_manager.asr_assets_ready(model_id) and not self.model_manager.missing_assets_for_config({"asr": {"engine": model_id}}):
-                from voiceflow.config import derive_engine_policy
                 use_gpu, idle_min = derive_engine_policy(model_id)
                 if self._has_active_sessions():
                     self._deferred_reconcile = True
@@ -340,9 +339,13 @@ class DictationController:
             elif force_cfg is not None:
                 self._publish_runtime(cfg, None, keep_provider=True)
 
-            # 2) ASR engine readiness (always derive hardware-adaptive GPU + idle VRAM policy)
-            target_eng = self._asr_pending_engine or cfg.asr.engine
-            target_gpu, target_idle = derive_engine_policy(target_eng)
+            # 2) ASR engine readiness (respect persisted use_gpu/idle_unload_minutes; derive defaults on engine switch)
+            if self._asr_pending_engine:
+                target_eng = self._asr_pending_engine
+                target_gpu, target_idle = derive_engine_policy(target_eng)
+            else:
+                target_eng = cfg.asr.engine
+                target_gpu, target_idle = cfg.asr.use_gpu, cfg.asr.idle_unload_minutes
             want_asr_key = (target_eng, target_gpu)
             if self.model_manager.asr_assets_ready(target_eng):
                 if (want_asr_key != self._asr_active_key or not self.asr.is_ready) and self.asr.loading_engine_name != target_eng:
@@ -605,16 +608,29 @@ class DictationController:
         self._finalize_exec.shutdown(wait=False)
         self._polish_exec.shutdown(wait=False)
 
+    def patch_config(self, patch: Dict[str, Any]) -> AppConfig:
+        """Atomically merge a field-level patch and apply it under _config_op_lock."""
+        with self._config_op_lock:
+            new_cfg = merge_config_patch(self.config, patch)
+            self.apply_config(new_cfg)
+            return new_cfg
+
     def apply_config(self, new_cfg: AppConfig) -> None:
-        """Serialized config update with explicit persistence and surgical component diffing."""
+        """Serialized config update with rollback-safe autostart, explicit persistence, and surgical diffing."""
         with self._config_op_lock:
             old_cfg = self.config
-            save_config(new_cfg)
-            self._reconcile_components(force_cfg=new_cfg)
-
             if new_cfg.ui.autostart != old_cfg.ui.autostart:
                 if not set_windows_autostart(new_cfg.ui.autostart):
                     raise RuntimeError("无法写入 Windows 开机启动项")
+
+            save_config(new_cfg)
+            self._reconcile_components(force_cfg=new_cfg)
+
+            if self._enable_hw_io and new_cfg.ui.hud_enabled != old_cfg.ui.hud_enabled:
+                if new_cfg.ui.hud_enabled:
+                    self.hud.start()
+                else:
+                    self.hud.stop()
 
             if new_cfg.storage.history_max_items != old_cfg.storage.history_max_items:
                 self.history.resize(new_cfg.storage.history_max_items)
@@ -705,6 +721,23 @@ class DictationController:
 
     def get_audio_level(self) -> float:
         return self._audio.current_level if self._audio is not None else 0.0
+
+    def is_mic_active(self) -> bool:
+        return bool(self._audio is not None and self._audio.is_running)
+
+    def set_mic_test(self, active: bool) -> bool:
+        """Open or release the microphone for Settings level testing without disturbing active dictations."""
+        if self._audio is None:
+            return False
+        if active:
+            if not self._audio.start():
+                raise RuntimeError("无法打开麦克风，请检查设备或权限")
+            with self._audio._lock:
+                self._audio._schedule_idle_release_locked()
+            return True
+        if not self._has_active_sessions():
+            self._audio.stop()
+        return self._audio.is_running
 
     def start_dictation(self) -> Optional[str]:
         if self._shutting_down.is_set():

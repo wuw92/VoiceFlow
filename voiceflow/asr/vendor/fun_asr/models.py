@@ -83,17 +83,25 @@ class Models:
             n_batch=2048,
             n_ubatch=self.config.n_ubatch,
             n_threads=self.config.n_threads,
+            n_threads_batch=self.config.n_threads_batch,
         )
         
         # 6. Prompt构建器
-        vprint("[6/6] 初始化 Prompt 构建器器...", verbose)
+        vprint("[6/6] 初始化 Prompt 构建器...", verbose)
         self.prompt_builder = PromptBuilder(self.vocab, self.embedding_table)
 
     def cleanup(self):
+        import gc
         self.ctx = None
         self.model = None
         self.encoder = None
         self.ctc_decoder = None
+        self.prompt_builder = None
+        if self.embedding_table is not None:
+            if hasattr(self.embedding_table, "close"):
+                self.embedding_table.close()
+            self.embedding_table = None
         self._initialized = False
+        gc.collect()
         print("[ASR] 资源已释放")
 

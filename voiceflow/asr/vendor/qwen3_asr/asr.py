@@ -3,29 +3,17 @@ import os
 import time
 import re
 import codecs
-import dataclasses
 import numpy as np
-import multiprocessing as mp
-from pathlib import Path
 from collections import deque
-from typing import Optional, List
+from typing import Optional
 
-from .schema import MsgType, StreamingMessage, DecodeResult, ASREngineConfig, TranscribeResult, ForcedAlignItem, ForcedAlignResult
-from .utils import normalize_language_name, validate_language
+from .schema import DecodeResult, ASREngineConfig
 from .encoder import QwenAudioEncoder
-from . import llama
+from . import llama, logger
 
-@dataclasses.dataclass
-class ASRS_Segment:
-    """管理分片记忆及其物理时间坐标"""
-    idx: int
-    audio_start: float
-    audio_end: float
-    text: str = ""
-    items: List[ForcedAlignItem] = None   
 
 class QwenASREngine:
-    """Qwen3-ASR 流式转录引擎 (GGUF 后端) - 统一辅助进程架构"""
+    """Qwen3-ASR 推理引擎 (GGUF 后端)"""
     def __init__(self, config: ASREngineConfig):
         self.config = config
         self.verbose = config.verbose
@@ -44,14 +32,8 @@ class QwenASREngine:
             dml_pad_to=config.dml_pad_to,
             verbose=self.verbose
         )
-
-        # 2. 初始化 Aligner (可选)
-        self.aligner = None
-        if config.enable_aligner and config.align_config:
-            from .aligner import QwenForcedAligner
-            self.aligner = QwenForcedAligner(config.align_config)
         
-        # 3. 加载识别 LLM
+        # 2. 加载识别 LLM
         self.model = llama.LlamaModel(llm_gguf, use_gpu=config.llm_use_gpu)
         self.embedding_table = llama.get_token_embeddings_gguf(llm_gguf)
         self.ctx = llama.LlamaContext(self.model, n_ctx=config.n_ctx, n_batch=4096, embeddings=False)
@@ -64,6 +46,15 @@ class QwenASREngine:
         self.ID_ASR_TEXT = self.model.token_to_id("<asr_text>")
 
     def shutdown(self):
+        import gc
+        self.ctx = None
+        self.model = None
+        self.encoder = None
+        if self.embedding_table is not None:
+            if hasattr(self.embedding_table, "close"):
+                self.embedding_table.close()
+            self.embedding_table = None
+        gc.collect()
         if self.verbose: print("--- [QwenASR] 引擎已关闭 ---")
 
     def _build_prompt_embd(self, audio_embd: np.ndarray, prefix_text: str, context: Optional[str], language: Optional[str]):
@@ -190,150 +181,13 @@ class QwenASREngine:
         streaming: bool = True, 
     ) -> DecodeResult:
         """带熔断加温重试的高层推理封装"""
+        res = DecodeResult()
         for i in range(4):
             res = self._decode(full_embd, prefix_text, rollback_num, is_last_chunk, temperature, streaming=streaming)
             if not res.is_aborted:
                 break
             temperature += 0.3
-            res.text += "====解码有误，强制熔断===="
-            print(f"\n\n[!] 触发重试 (Temp -> {temperature:.1f})\n")
-        return res 
-
-    def _print_stats(self, stats: dict, audio_duration: float, t_total: float):
-        """打印转录过程的性能统计指标"""
-        rtf = t_total / audio_duration if audio_duration > 0 else 0
-        pre_speed = stats["prefill_tokens"] / stats["prefill_time"] if stats["prefill_time"] > 0 else 0
-        gen_speed = stats["decode_tokens"] / stats["decode_time"] if stats["decode_time"] > 0 else 0
-        
-        print(f"\n\n📊 性能统计:")
-        print(f"  🔹 RTF (实时率) : {rtf:.3f} (越小越快)")
-        print(f"  🔹 音频时长    : {audio_duration:.2f} 秒")
-        print(f"  🔹 总处理耗时  : {t_total:.2f} 秒")
-        if stats.get("align_time"):
-            print(f"  🔹 对齐耗时    : {stats['align_time']:.3f} 秒")
-        print(f"  🔹 编码耗时    : {stats['encode_time']:.3f} 秒")
-        print(f"  🔹 LLM 预填充  : {stats['prefill_time']:.3f} 秒 ({stats['prefill_tokens']} tokens, {pre_speed:.1f} tokens/s)")
-        print(f"  🔹 LLM 生成    : {stats['decode_time']:.3f} 秒 ({stats['decode_tokens']} tokens, {gen_speed:.1f} tokens/s)")
-
-    def transcribe(
-        self, 
-        audio_file: str, 
-        language: Optional[str] = None, 
-        context: Optional[str] = None, 
-        start_second: float = 0.0,
-        duration: float = 0.0,
-        temperature: float = 0.4,
-        rollback_num: int = 5
-    ) -> TranscribeResult:
-        """运行完整转录流水线 (从文件加载音频)"""
-        from .audio import load_audio
-        audio = load_audio(audio_file, start_second=start_second, duration=duration)
-        
-        return self.asr(
-            audio=audio,
-            context=context or "",
-            language=language,
-            chunk_size_sec=self.config.chunk_size,
-            memory_chunks=self.config.memory_num,
-            temperature=temperature,
-            rollback_num=rollback_num
-        )
-
-    def asr(
-        self, 
-        audio: np.ndarray,
-        context: Optional[str],
-        language: Optional[str],
-        chunk_size_sec: float = 40.0,
-        memory_chunks: int = 2,
-        temperature: float = 0.4,
-        rollback_num: int = 5
-    ) -> TranscribeResult:
-        """运行完整转录流水线 (三级流水线：i+1 预取, i 识别, i-1 对齐)"""
-        # 语言归一化与校验
-        if language:
-            language = normalize_language_name(language)
-            validate_language(language)
-
-        sr = 16000
-        samples_per_chunk = int(chunk_size_sec * sr)
-        total_len = len(audio)
-        num_chunks = int(np.ceil(total_len / samples_per_chunk))
-        total_duration = total_len / sr
-        
-        # 记忆管理 (预定义所有分片的物理边界)
-        all_segments: List[ASRS_Segment] = [
-            ASRS_Segment(
-                idx=i,
-                audio_start=i * chunk_size_sec,
-                audio_end=min((i + 1) * chunk_size_sec, total_duration)
-            ) for i in range(num_chunks)
-        ]
-        asr_memory = deque(maxlen=memory_chunks) # 存储 (embd, text)
-        total_full_text = ""
-        all_aligned_items: List[ForcedAlignItem] = []
-        
-        # 统计指标
-        stats = {
-            "prefill_time": 0.0, "decode_time": 0.0,
-            "prefill_tokens": 0, "decode_tokens": 0,
-            "encode_time": 0.0, "align_time": 0.0,
-        }
-        t_main_start = time.time()
-
-        # --- 顺序同步处理循环 ---
-        for i in range(num_chunks):
-            # 1. 编码第 i 片段
-            s, e = i * samples_per_chunk, min((i + 1) * samples_per_chunk, total_len)
-            chunk_data = audio[s:e]
-            if len(chunk_data) < samples_per_chunk: 
-                chunk_data = np.pad(chunk_data, (0, samples_per_chunk - len(chunk_data)))
-            
-            audio_feature, enc_time = self.encoder.encode(chunk_data)
-            stats["encode_time"] += enc_time
-            was_last = (i == num_chunks - 1)
-
-            # 2. 识别第 i 片段文字
-            prefix_text = "".join([m[1] for m in asr_memory])
-            combined_audio = np.concatenate([m[0] for m in asr_memory] + [audio_feature], axis=0)
-            full_embd = self._build_prompt_embd(combined_audio, prefix_text, context, language)
-            
-            # 带熔断加温重试的解码调用
-            res = self._safe_decode(full_embd, prefix_text, rollback_num, was_last, temperature)
-
-            # 更新记忆与统计
-            all_segments[i].text = res.text
-            asr_memory.append((audio_feature, res.text))
-            
-            total_full_text += res.text
-            stats["prefill_tokens"] += res.n_prefill; stats["prefill_time"] += res.t_prefill
-            stats["decode_tokens"] += res.n_generate; stats["decode_time"] += res.t_generate
-
-            # 3. 对齐第 i 片段 (同步)
-            if self.aligner and res.text.strip():
-                t_align_start = time.time()
-                # 计算偏移（同步版本逻辑简化：直接使用片起点，不考虑前片动态边界）
-                offset_sec = all_segments[i].audio_start
-                s_smpl, e_smpl = int(offset_sec * sr), int(all_segments[i].audio_end * sr)
-                audio_slice = audio[s_smpl:e_smpl]
-                
-                align_res = self.aligner.align(
-                    audio_slice, 
-                    res.text, 
-                    language=language, 
-                    offset_sec=float(offset_sec)
-                )
-                all_segments[i].items = align_res.items
-                all_aligned_items.extend(align_res.items)
-                stats["align_time"] += (time.time() - t_align_start)
-
-        # 4. 结果整理
-        all_aligned_items.sort(key=lambda x: x.start_time)
-        t_total = time.time() - t_main_start
-        if self.verbose: self._print_stats(stats, total_duration, t_total)
-            
-        return TranscribeResult(
-            text=total_full_text,
-            alignment=ForcedAlignResult(items=all_aligned_items) if all_aligned_items else None,
-            performance=stats
-        )
+            logger.warning(f"[QwenASR] 解码熔断重试 ({i + 1}/4, temp={temperature:.1f})")
+        if res.is_aborted:
+            raise RuntimeError("Qwen3-ASR decoder repetition-loop abort")
+        return res

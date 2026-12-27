@@ -1,9 +1,0 @@
-# VoiceFlow 示例常用词库（每行一词，支持「主词 | 别名」与「~~~黑名单词」）
-# 首次运行会自动在 %LOCALAPPDATA%\VoiceFlow\hotwords.txt 创建您自己的个人词库
-VoiceFlow
-FastAPI
-PyTorch
-PostgreSQL
-Kubernetes
-Vulkan
-ONNX

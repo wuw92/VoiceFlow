@@ -8,8 +8,6 @@ import json
 import threading
 import time
 
-import pytest
-
 from voiceflow.config import AppConfig, merge_config_patch
 from voiceflow.input.hotkey import HotkeyStateMachine
 from voiceflow.lexicon.store import LexiconStore, append_hotword_safely
@@ -145,6 +143,35 @@ def test_perf_stateless_polisher_seam_stitch_and_live_hud():
     # 3) Wide 28-char streaming HUD renders cleanly at 200% DPI under 2ms
     img = render_pill_image("recording", "#FF4D5E", text="…正在实时预览长达二十八个字的高清流式润色字幕", timer_text="0:12", scale=2.0)
     assert img.size[0] > 600 and img.size[1] > 100
+
+    # 4) Out-of-order concurrent polish completion still emits strictly ordered HUD previews
+    ordered_hud = []
+
+    class ReversedDelayProvider:
+        def update_hotwords(self, hotwords): pass
+
+        def polish(self, text, *, context, cancel_event, prev_tail="", dynamic_candidates=None):
+            if "第一段" in text:
+                time.sleep(0.18)
+            return text
+
+        def warmup(self): pass
+        def close(self): pass
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pol2 = SessionPolisher(
+            ReversedDelayProvider(),
+            cfg,
+            executor=pool,
+            context_getter=lambda: "",
+            cancel_event=threading.Event(),
+            on_polished_update=lambda txt: ordered_hud.append(txt),
+        )
+        pol2.submit_segment("第一段非常长的测试文本用来超过三十字阈值并故意慢一点完成验证顺序拼接。")
+        pol2.submit_segment("第二段同样非常长的测试文本用来超过三十字阈值并故意先完成验证不会乱序。")
+        pol2.finalize()
+    assert len(ordered_hud) == 2
+    assert ordered_hud[-1].index("第一段") < ordered_hud[-1].index("第二段")
 
 
 def test_openai_compat_provider_real_http_polish_and_dynamic_candidates():

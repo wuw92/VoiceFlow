@@ -6,8 +6,7 @@
 - 真正每像素 Alpha 透明、丝滑抗锯齿全圆角（Pill）+ 柔和弥散外阴影，告别 Tkinter 直角黑框；
 - WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT，
   绝不抢占前台输入框焦点，且鼠标完全穿透不遮挡点击；
-- 动态按内容宽度自适应胶囊尺寸，元素分区排布，彻底杜绝文字与声波柱重叠；
-- 内置纯内存合成柔和提示音（无磁盘文件、异步播放、可开关）。
+- 动态按内容宽度自适应胶囊尺寸，元素分区排布，彻底杜绝文字与声波柱重叠。
 """
 
 from __future__ import annotations
@@ -743,8 +742,6 @@ class StatusHUD:
                     if kind == "quit":
                         _hide_now()
                         return
-                    elif kind == "hide":
-                        _hide_now()
                     elif kind == "recording":
                         _refresh_monitor()
                         state["mode"] = "recording"

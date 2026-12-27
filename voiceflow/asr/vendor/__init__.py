@@ -1,5 +1,5 @@
 # coding: utf-8
-"""Read-only vendored ASR inference runtimes (Fun-ASR-Nano & SenseVoice-Small)."""
+"""Vendored zero-PyTorch ASR inference runtimes (Fun-ASR-Nano, Qwen3-ASR & SenseVoice-Small)."""
 
 from voiceflow.logging_setup import logger
 

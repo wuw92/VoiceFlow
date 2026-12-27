@@ -1,5 +1,5 @@
 # coding: utf-8
-"""Single-source-of-truth configuration, hardware detection, and scene presets."""
+"""Single-source-of-truth configuration and hardware-adaptive engine policy."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import psutil
 
-from voiceflow import DATA_DIR, RUNTIME_DIR
+from voiceflow import DATA_DIR
 from voiceflow.logging_setup import logger
 
 SETTINGS_PATH = DATA_DIR / "settings.json"

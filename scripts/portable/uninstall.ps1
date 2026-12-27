@@ -1,5 +1,6 @@
 #Requires -Version 5.1
 param(
+    [switch]$RemoveModels,
     [switch]$RemoveData,
     [switch]$All
 )
@@ -23,12 +24,5 @@ if (Test-Path -LiteralPath $installDir) {
     }
 }
 
-$dataDir = Join-Path $env:LOCALAPPDATA "VoiceFlow"
-if ($RemoveData -or $All) {
-    if (Test-Path -LiteralPath $dataDir) {
-        Remove-Item -LiteralPath $dataDir -Recurse -Force
-    }
-} else {
-    Write-Host "Preserved user data, models and runtime at $dataDir."
-}
+Remove-VoiceFlowUserData -RemoveModels:$RemoveModels -RemoveData:$RemoveData -All:$All
 Write-Host "VoiceFlow uninstall complete." -ForegroundColor Green

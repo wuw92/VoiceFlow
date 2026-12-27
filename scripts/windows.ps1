@@ -1,10 +1,13 @@
 #Requires -Version 5.1
 
 function Stop-RunningVoiceFlow {
-    param([string]$Pythonw)
+    param([string]$Pythonw = "")
 
     $running = @(Get-CimInstance Win32_Process -Filter "Name = 'pythonw.exe'" |
-        Where-Object { $_.ExecutablePath -eq $Pythonw -and $_.CommandLine -match '\s-m\s+voiceflow(?:\s|$)' })
+        Where-Object {
+            $_.CommandLine -match '\s-m\s+voiceflow(?:\s|$)' -and
+            (-not $Pythonw -or $_.ExecutablePath -eq $Pythonw)
+        })
     if (-not $running) { return }
 
     Write-Host "Stopping VoiceFlow..."
@@ -16,10 +19,36 @@ function Stop-RunningVoiceFlow {
 
     foreach ($instance in $running) {
         $process = Get-Process -Id $instance.ProcessId -ErrorAction SilentlyContinue
-        if ($process -and $process.Path -eq $Pythonw) {
+        if ($process -and (-not $Pythonw -or $process.Path -eq $Pythonw)) {
             Stop-Process -Id $process.Id -Force
             Wait-Process -Id $process.Id -Timeout 3 -ErrorAction SilentlyContinue
         }
+    }
+}
+
+function New-VoiceFlowShortcuts {
+    param(
+        [string]$Pythonw,
+        [string]$WorkingDirectory,
+        [string]$IconPath = ""
+    )
+
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($folder in "DesktopDirectory", "Programs") {
+        $dir = [Environment]::GetFolderPath($folder)
+        if (-not (Test-Path -LiteralPath $dir)) {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        }
+        $lnkPath = Join-Path $dir "VoiceFlow.lnk"
+        $shortcut = $shell.CreateShortcut($lnkPath)
+        $shortcut.TargetPath = $Pythonw
+        $shortcut.Arguments = "-m voiceflow"
+        $shortcut.WorkingDirectory = $WorkingDirectory
+        $shortcut.Description = "VoiceFlow Local Voice Dictation"
+        if ($IconPath -and (Test-Path -LiteralPath $IconPath)) {
+            $shortcut.IconLocation = "$IconPath,0"
+        }
+        $shortcut.Save()
     }
 }
 
@@ -34,8 +63,12 @@ function Complete-VoiceFlowSetup {
 
     $python = Join-Path $PythonDir "python.exe"
     $pythonw = Join-Path $PythonDir "pythonw.exe"
-    & $python (Join-Path $PSScriptRoot "create_shortcut.py") --pythonw $pythonw
-    if ($LASTEXITCODE -ne 0) { throw "Failed to create VoiceFlow shortcuts." }
+    $iconPath = ""
+    try {
+        $resolved = (& $python -c "from pathlib import Path; import voiceflow; p = Path(voiceflow.__file__).parent / 'assets' / 'voiceflow.ico'; print(p if p.is_file() else '')" 2>$null)
+        if ($resolved) { $iconPath = ($resolved | Select-Object -First 1).Trim() }
+    } catch {}
+    New-VoiceFlowShortcuts -Pythonw $pythonw -WorkingDirectory $PythonDir -IconPath $iconPath
 
     if ($Autostart) {
         $enableAutostart = @'
@@ -78,5 +111,29 @@ function Remove-VoiceFlowRegistration {
         if ((Test-Path -LiteralPath $path) -and $shell.CreateShortcut($path).TargetPath -eq $Pythonw) {
             Remove-Item -LiteralPath $path -Force
         }
+    }
+}
+
+function Remove-VoiceFlowUserData {
+    param(
+        [switch]$RemoveModels,
+        [switch]$RemoveData,
+        [switch]$All
+    )
+
+    $dataDir = Join-Path $env:LOCALAPPDATA "VoiceFlow"
+    if ($RemoveData -or $All) {
+        if (Test-Path -LiteralPath $dataDir) {
+            Remove-Item -LiteralPath $dataDir -Recurse -Force
+        }
+    } elseif ($RemoveModels) {
+        foreach ($sub in "models", "runtime") {
+            $path = Join-Path $dataDir $sub
+            if (Test-Path -LiteralPath $path) {
+                Remove-Item -LiteralPath $path -Recurse -Force
+            }
+        }
+    } else {
+        Write-Host "Preserved user data, models and runtime at $dataDir."
     }
 }

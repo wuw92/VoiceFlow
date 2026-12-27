@@ -20,7 +20,7 @@ try {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $stage
     }
 
-    Stop-RunningVoiceFlow -Pythonw (Join-Path $installDir "pythonw.exe")
+    Stop-RunningVoiceFlow
     if (Test-Path -LiteralPath $installDir) {
         [IO.Directory]::Move($installDir, $backup)
     }

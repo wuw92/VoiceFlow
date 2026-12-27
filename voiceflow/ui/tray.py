@@ -3,25 +3,49 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import threading
 from typing import Callable, Optional
 
 from PIL import Image, ImageDraw
 import pystray
 
+_TRAY_ICON_ASSET = Path(__file__).resolve().parent.parent / "assets" / "voiceflow_tray.png"
+_BASE_ICON_CACHE: Optional[Image.Image] = None
+
+
+def _load_base_tray_icon(size: int = 64) -> Optional[Image.Image]:
+    global _BASE_ICON_CACHE
+    if _BASE_ICON_CACHE is not None and _BASE_ICON_CACHE.size == (size, size):
+        return _BASE_ICON_CACHE.copy()
+    if _TRAY_ICON_ASSET.is_file():
+        try:
+            with Image.open(_TRAY_ICON_ASSET) as raw:
+                base = raw.convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
+            _BASE_ICON_CACHE = base
+            return base.copy()
+        except Exception:
+            pass
+    return None
+
 
 def _make_tray_icon(dot_color: str = "#22C55E") -> Image.Image:
     size = 64
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-    # Dark slate rounded badge with glowing mic wave + status indicator
-    draw.rounded_rectangle((4, 4, 60, 60), radius=16, fill="#0F172A", outline="#334155", width=2)
-    # Three crisp equalizer bars
-    draw.rounded_rectangle((17, 25, 23, 41), radius=3, fill="#E2E8F0")
-    draw.rounded_rectangle((29, 17, 35, 47), radius=3, fill="#38BDF8")
-    draw.rounded_rectangle((41, 25, 47, 41), radius=3, fill="#E2E8F0")
-    # Bottom-right live status dot
-    draw.ellipse((44, 44, 58, 58), fill=dot_color, outline="#0F172A", width=2)
+    img = _load_base_tray_icon(size)
+    if img is None:
+        img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        # Fallback: dark slate rounded badge with equalizer bars
+        draw.rounded_rectangle((4, 4, 60, 60), radius=16, fill="#0F172A", outline="#334155", width=2)
+        draw.rounded_rectangle((17, 25, 23, 41), radius=3, fill="#E2E8F0")
+        draw.rounded_rectangle((29, 17, 35, 47), radius=3, fill="#38BDF8")
+        draw.rounded_rectangle((41, 25, 47, 41), radius=3, fill="#E2E8F0")
+    else:
+        draw = ImageDraw.Draw(img)
+    # Bottom-right live status dot with dual-contrast ring (visible on both dark and light taskbars)
+    draw.ellipse((41, 41, 61, 61), fill=(255, 255, 255, 230))
+    draw.ellipse((43, 43, 59, 59), fill="#0F172A")
+    draw.ellipse((45, 45, 57, 57), fill=dot_color)
     return img
 
 

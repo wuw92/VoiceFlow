@@ -634,3 +634,101 @@ def test_uipi_elevated_and_window_switched_delivery_feedback(tmp_path):
     sw_hud, sw_hist = _run_case("window_switched")
     assert len(sw_hud) == 1 and "窗口已切换" in sw_hud[0]
     assert sw_hist["pasted"] is False and sw_hist["note"] == "copied"
+
+
+def test_custom_shiba_icon_assets_tray_and_web_favicons(tmp_path, monkeypatch):
+    """Verify transparent RGBA Shiba icon assets, tray rendering with status dot + fallback, and Web UI favicons."""
+    from pathlib import Path
+    from PIL import Image
+    from voiceflow.ui import tray as tray_mod
+
+    assets_dir = Path(tray_mod.__file__).resolve().parent.parent / "assets"
+    png_path = assets_dir / "voiceflow.png"
+    tray_png_path = assets_dir / "voiceflow_tray.png"
+    ico_path = assets_dir / "voiceflow.ico"
+    assert png_path.is_file() and tray_png_path.is_file() and ico_path.is_file()
+
+    for img_path in (png_path, tray_png_path):
+        with Image.open(img_path) as im:
+            assert im.size == (256, 256) and im.mode == "RGBA"
+            # All 4 outer corners must be fully transparent (no opaque background box)
+            for cx, cy in ((0, 0), (255, 0), (0, 255), (255, 255)):
+                assert im.getpixel((cx, cy))[3] == 0
+
+    with Image.open(ico_path) as ico:
+        sizes = set(ico.ico.sizes())
+        for expected in ((16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)):
+            assert expected in sizes
+
+    # Tray icon renders 64x64 RGBA with transparent corners and bottom-right status dot + fallback
+    rendered = tray_mod._make_tray_icon("#22C55E")
+    assert rendered.size == (64, 64) and rendered.mode == "RGBA"
+    assert rendered.getpixel((0, 0))[3] == 0  # transparent background preserved from voiceflow_tray.png
+    assert rendered.getpixel((51, 51))[:3] == (34, 197, 94)  # green status dot
+
+    monkeypatch.setattr(tray_mod, "_BASE_ICON_CACHE", None)
+    monkeypatch.setattr(tray_mod, "_TRAY_ICON_ASSET", tmp_path / "missing.png")
+    fallback = tray_mod._make_tray_icon("#EF4444")
+    assert fallback.size == (64, 64) and fallback.getpixel((51, 51))[:3] == (239, 68, 68)
+
+    # Settings Web UI serves /favicon.png and /favicon.ico without requiring X-Session-Token
+    cfg = merge_config_patch(AppConfig(), {"ui": {"hud_enabled": False}, "storage": {"eval_ring_enabled": False}})
+    ctl = DictationController(cfg=cfg, models_dir=tmp_path / "m", enable_hw_io=False)
+    web = SettingsWebServer(ctl)
+    try:
+        url = web.start()
+        html = urllib.request.urlopen(url, timeout=3).read().decode("utf-8")
+        assert 'href="/favicon.png"' in html and 'href="/favicon.ico"' in html
+        for path, ctype in (("favicon.png", "image/png"), ("favicon.ico", "image/x-icon")):
+            with urllib.request.urlopen(url + path, timeout=3) as resp:
+                assert resp.status == 200
+                assert ctype in resp.headers.get("Content-Type", "")
+                assert len(resp.read()) > 1024
+    finally:
+        web.stop()
+        ctl.stop()
+
+
+def test_config_respects_persisted_gpu_policy_and_rollback_safe_autostart(tmp_path, monkeypatch):
+    """Verify persisted asr.use_gpu/idle_unload_minutes are honored and autostart failure does not persist."""
+    m = tmp_path / "models"
+    r = tmp_path / "runtime"
+    (m / "Fun-ASR-Nano").mkdir(parents=True)
+    (r / "llama").mkdir(parents=True)
+    (m / "silero_vad.onnx").write_bytes(b"x" * 2048)
+    for f in ("llama.dll", "ggml.dll", "ggml-base.dll"):
+        (r / "llama" / f).write_bytes(b"x" * 2048)
+    for f in ("Fun-ASR-Nano-Encoder-Adaptor.fp16.onnx", "Fun-ASR-Nano-CTC.fp16.onnx", "Fun-ASR-Nano-Decoder.q5_k.gguf", "tokens.txt"):
+        (m / "Fun-ASR-Nano" / f).write_bytes(b"x" * 2048)
+
+    seen_load = []
+    cfg = merge_config_patch(AppConfig(), {
+        "asr": {"engine": "fun_asr_nano", "use_gpu": False, "idle_unload_minutes": 7},
+        "ui": {"hud_enabled": False, "autostart": False},
+    })
+    ctl = DictationController(cfg=cfg, models_dir=m, enable_hw_io=False)
+    ctl.model_manager = ModelManager(models_dir=m, runtime_dir=r)
+    ctl.asr.stop()
+    ctl.asr = AsrWorker(
+        models_dir=m,
+        engine_factory=lambda name, **kw: (
+            seen_load.append((name, kw.get("use_gpu"))) or
+            type("E", (), {"name": name, "transcribe": lambda *a, **k: "", "update_hotwords": lambda *a: None, "close": lambda *a: None})()
+        ),
+    )
+    try:
+        ctl._reconcile_components()
+        assert ctl.asr.wait_ready(timeout=3.0)
+        deadline = time.monotonic() + 2.0
+        while ctl.asr._idle_unload_sec != 7 * 60 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert seen_load == [("fun_asr_nano", False)]
+        assert ctl.asr._idle_unload_sec == 7 * 60
+
+        # Autostart registry failure MUST NOT persist autostart=True
+        monkeypatch.setattr("voiceflow.controller.set_windows_autostart", lambda enabled: False)
+        with pytest.raises(RuntimeError):
+            ctl.patch_config({"ui": {"autostart": True}})
+        assert ctl.config.ui.autostart is False
+    finally:
+        ctl.stop()

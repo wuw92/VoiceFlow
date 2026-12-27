@@ -26,8 +26,8 @@ Set-Location $Root
 
 Write-Host "=== VoiceFlow Setup ===" -ForegroundColor Cyan
 
-# 0. Gracefully stop any running VoiceFlow instance from this checkout (safe for updates)
-Stop-RunningVoiceFlow -Pythonw (Join-Path $Root ".venv\Scripts\pythonw.exe")
+# 0. Gracefully stop any running VoiceFlow instance (dev or portable) before updating
+Stop-RunningVoiceFlow
 
 $venvPy = Join-Path $Root ".venv\Scripts\python.exe"
 $uvCmd = Get-Command uv -ErrorAction SilentlyContinue

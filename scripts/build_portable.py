@@ -61,8 +61,7 @@ def install_packages(version: str, app: Path) -> None:
 
 
 def write_bundle(stage: Path, output: Path) -> None:
-    for name in ("windows.ps1", "create_shortcut.py"):
-        shutil.copy2(SCRIPTS / name, stage)
+    shutil.copy2(SCRIPTS / "windows.ps1", stage)
     launcher = (SCRIPTS / "portable" / "launcher.bat").read_text(encoding="ascii")
     for name in ("install", "uninstall"):
         shutil.copy2(SCRIPTS / "portable" / f"{name}.ps1", stage)

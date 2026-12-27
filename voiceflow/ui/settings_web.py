@@ -5,22 +5,27 @@ from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from pathlib import Path
 import secrets
 import threading
 from typing import Any, Dict, Optional
 import webbrowser
 
 from voiceflow.audio.capture import AudioCapture
-from voiceflow.config import detect_hardware, merge_config_patch
+from voiceflow.config import detect_hardware
 from voiceflow.logging_setup import logger
 from voiceflow.platform.win32 import set_clipboard_text
 from voiceflow.polish.providers import OpenAICompatProvider
+
+_ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
 
 _HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
+<link rel="icon" type="image/png" href="/favicon.png" />
+<link rel="icon" href="/favicon.ico" />
 <title>VoiceFlow</title>
 <style>
   :root {
@@ -135,6 +140,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         <div class="meter-wrap">
           <span class="desc" style="margin:0;white-space:nowrap">输入音量</span>
           <div class="meter" role="progressbar" aria-label="输入音量"><i id="micBar"></i></div>
+          <button class="btn ghost" id="btnMicTest" onclick="toggleMicTest()">测试</button>
         </div>
       </div>
       <div class="row-item col">
@@ -412,6 +418,21 @@ function patchKey() {
 function patchDevice() {
   sendPatch({ input: { audio_device: document.getElementById("in_device").value } });
 }
+let MIC_TESTING = false;
+function updateMicTestBtn(active) {
+  MIC_TESTING = Boolean(active);
+  const btn = document.getElementById("btnMicTest");
+  if (btn) btn.textContent = MIC_TESTING ? "停止" : "测试";
+}
+async function toggleMicTest() {
+  try {
+    const r = await api("/api/audio/test", "POST", { active: !MIC_TESTING });
+    updateMicTestBtn(r.active);
+    if (!r.active) document.getElementById("micBar").style.width = "0%";
+  } catch (e) {
+    toast(e.message || "无法打开麦克风");
+  }
+}
 function patchAutostart() {
   sendPatch({ ui: { autostart: document.getElementById("ui_autostart").checked } });
 }
@@ -529,6 +550,7 @@ setInterval(async () => {
   try {
     const r = await api("/api/audio/level");
     document.getElementById("micBar").style.width = Math.min(100, Math.round((r.level || 0) * 100)) + "%";
+    if (typeof r.mic_active === "boolean") updateMicTestBtn(r.mic_active);
     if (typeof r.history_ver === "number" && LAST_HIST_VER !== -1 && r.history_ver !== LAST_HIST_VER) {
       refreshHistory();
     }
@@ -639,6 +661,21 @@ class SettingsWebServer:
                         self.end_headers()
                         self.wfile.write(html)
                         return
+                    if self.path in ("/favicon.png", "/favicon.ico"):
+                        fname = "voiceflow.png" if self.path.endswith(".png") else "voiceflow.ico"
+                        ctype = "image/png" if self.path.endswith(".png") else "image/x-icon"
+                        asset = _ASSETS_DIR / fname
+                        if not asset.is_file():
+                            self.send_error(404)
+                            return
+                        data = asset.read_bytes()
+                        self.send_response(200)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Cache-Control", "public, max-age=86400")
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+                        return
                     if not self._auth_ok():
                         self._send_json(403, {"ok": False, "error": "Invalid session token"})
                         return
@@ -655,6 +692,7 @@ class SettingsWebServer:
                         self._send_json(200, {
                             "ok": True,
                             "level": round(parent._ctl.get_audio_level(), 3),
+                            "mic_active": bool(parent._ctl.is_mic_active()),
                             "history_ver": parent._ctl.history.version,
                         })
                         return
@@ -667,8 +705,7 @@ class SettingsWebServer:
                     try:
                         body = self._read_json()
                         if self.path == "/api/settings":
-                            new_cfg = merge_config_patch(parent._ctl.config, body)
-                            parent._ctl.apply_config(new_cfg)
+                            parent._ctl.patch_config(body)
                             cfg_dict, has_key = parent._masked_config_dict()
                             self._send_json(200, {
                                 "ok": True,
@@ -676,6 +713,10 @@ class SettingsWebServer:
                                 "api_key_configured": has_key,
                                 "polish_status": parent._polish_status(),
                             })
+                        elif self.path == "/api/audio/test":
+                            want = bool(body.get("active", True))
+                            active = parent._ctl.set_mic_test(want)
+                            self._send_json(200, {"ok": True, "active": active})
                         elif self.path == "/api/models/select":
                             mid = str(body.get("id", ""))
                             res = parent._ctl.select_or_install_model(mid)

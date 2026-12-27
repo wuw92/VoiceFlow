@@ -138,7 +138,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         </div>
       </div>
       <div class="row-item col">
-        <textarea class="practice" aria-label="试听写" placeholder="在这里试试听写"></textarea>
+        <textarea class="practice" aria-label="试听写" placeholder="点这里聚焦，按快捷键试试听写"></textarea>
       </div>
       <div class="row-item" style="cursor:pointer" onclick="toggleDrawer('vocabDrawer')">
         <div class="title">常用词</div>
@@ -334,7 +334,8 @@ function renderHistory(items) {
     const dt = new Date(h.timestamp * 1000).toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
     let statusTag = "";
     if (!h.pasted) {
-      if (h.note === "copied") statusTag = `<span class="tag">已复制</span>`;
+      if (h.note === "uipi_elevated") statusTag = `<span class="tag" title="目标窗口以管理员权限运行，Windows 安全机制阻止自动粘贴；文本已保留在剪贴板">管理员窗口 · 已复制</span>`;
+      else if (h.note === "copied") statusTag = `<span class="tag">已复制</span>`;
       else if (h.note === "incomplete") statusTag = `<span class="tag err">部分内容</span>`;
       else statusTag = `<span class="tag err">未能粘贴</span>`;
     }
@@ -362,7 +363,9 @@ function render(d) {
 
   const devSel = document.getElementById("in_device");
   const devs = d.audio_devices || [];
-  let opts = `<option value="">系统默认麦克风</option>` + devs.map(x =>
+  const defDev = devs.find(x => x.is_default);
+  const defLabel = defDev ? `系统默认（${defDev.name}）` : "系统默认麦克风";
+  let opts = `<option value="">${esc(defLabel)}</option>` + devs.map(x =>
     `<option value="${esc(x.name)}">${esc(x.name)}${x.is_default ? "（默认）" : ""}</option>`
   ).join("");
   if (c.input.audio_device && !devs.some(x => x.name === c.input.audio_device)) {
@@ -493,8 +496,9 @@ async function removeHotword(idx) {
 async function refreshHistory() {
   try {
     const d = await api("/api/history");
-    STATE.history = d.history || [];
-    renderHistory(STATE.history);
+    const items = d.history || [];
+    if (STATE) STATE.history = items;
+    renderHistory(items);
   } catch {}
 }
 async function copyHist(i) {

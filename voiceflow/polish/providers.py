@@ -138,11 +138,13 @@ class OpenAICompatProvider:
             raise ValueError("API URL is empty")
         with self._lock:
             if self._client is None:
-                import httpx
-                from openai import OpenAI
+                from openai import DefaultHttpxClient, OpenAI
 
                 use_h2 = importlib.util.find_spec("h2") is not None
-                http_client = httpx.Client(http2=use_h2, timeout=self._timeout_sec)
+                try:
+                    http_client = DefaultHttpxClient(http2=use_h2, timeout=self._timeout_sec)
+                except TypeError:
+                    http_client = DefaultHttpxClient(timeout=self._timeout_sec)
                 self._client = OpenAI(
                     base_url=self._api_url,
                     api_key=self._api_key or "local-placeholder",

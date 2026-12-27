@@ -20,6 +20,12 @@ if str(ROOT) not in sys.path:
 
 from voiceflow.controller import DictationController
 from voiceflow.logging_setup import logger
+from voiceflow.platform.win32 import (
+    EVENT_ACTIVATE,
+    EVENT_QUIT,
+    NamedEventListener,
+    signal_named_event,
+)
 from voiceflow.ui.settings_web import SettingsWebServer
 from voiceflow.ui.tray import TrayManager
 
@@ -48,7 +54,10 @@ def main() -> None:
     _install_thread_excepthook()
     mutex = _acquire_single_instance_mutex()
     if mutex is False:
-        logger.info("VoiceFlow is already running; exiting duplicate instance.")
+        if signal_named_event(EVENT_ACTIVATE):
+            logger.info("VoiceFlow is already running; activated existing Settings UI.")
+        else:
+            logger.info("VoiceFlow is already running; exiting duplicate instance.")
         return
 
     tray: TrayManager | None = None
@@ -63,6 +72,11 @@ def main() -> None:
         on_open_settings=web.open_in_browser,
         on_copy_last=controller.copy_last_dictation,
     )
+    ipc = NamedEventListener({
+        EVENT_ACTIVATE: lambda: web.open_in_browser(""),
+        EVENT_QUIT: tray.stop,
+    })
+    ipc.start()
     missing = controller.start()
     if missing:
         # Open directly at the visible unified model list (never a collapsed anchor)
@@ -71,6 +85,7 @@ def main() -> None:
     try:
         tray.run()
     finally:
+        ipc.stop()
         web.stop()
         controller.stop()
 

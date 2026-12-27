@@ -5,8 +5,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import shutil
+import sys
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
@@ -18,8 +20,19 @@ from voiceflow import MODELS_DIR, RUNTIME_DIR
 from voiceflow.config import detect_hardware
 from voiceflow.logging_setup import logger
 
-# Official release asset registry (ordered mirrors: domestic-friendly -> primary)
+# Official release asset registry (ordered mirrors: optional custom env -> official)
 LLAMA_CPP_RELEASE_TAG = "b10621"
+
+
+def _github_release_urls(raw_url: str) -> tuple[str, ...]:
+    """Build ordered URLs for GitHub Release assets: optional VOICEFLOW_GITHUB_MIRROR -> official."""
+    urls: List[str] = []
+    custom = os.environ.get("VOICEFLOW_GITHUB_MIRROR", "").strip()
+    if custom:
+        urls.append(custom.rstrip("/") + "/" + raw_url)
+    if raw_url not in urls:
+        urls.append(raw_url)
+    return tuple(urls)
 
 
 @dataclass(frozen=True)
@@ -59,7 +72,7 @@ def build_asset_catalog(
             target_dir=runtime_dir / "llama",
             required_files=("llama.dll", "ggml.dll", "ggml-base.dll"),
             approx_mb=42 if backend == "vulkan" else 38,
-            urls=(llama_base,),
+            urls=_github_release_urls(llama_base),
             archive_format="zip",
         ),
         AssetSpec(
@@ -91,8 +104,8 @@ def build_asset_catalog(
                 "tokens.txt",
             ),
             approx_mb=795,
-            urls=(
-                "https://github.com/HaujetZhao/CapsWriter-Offline/releases/download/models/Fun-ASR-Nano-GGUF.zip",
+            urls=_github_release_urls(
+                "https://github.com/HaujetZhao/CapsWriter-Offline/releases/download/models/Fun-ASR-Nano-GGUF.zip"
             ),
             archive_format="zip",
         ),
@@ -108,8 +121,8 @@ def build_asset_catalog(
                 "tokenizer.bpe.model",
             ),
             approx_mb=413,
-            urls=(
-                "https://github.com/HaujetZhao/CapsWriter-Offline/releases/download/models/Sensevoice-Small-ONNX.zip",
+            urls=_github_release_urls(
+                "https://github.com/HaujetZhao/CapsWriter-Offline/releases/download/models/Sensevoice-Small-ONNX.zip"
             ),
             archive_format="zip",
         ),
@@ -125,8 +138,8 @@ def build_asset_catalog(
                 "qwen3_asr_llm.gguf",
             ),
             approx_mb=1345,
-            urls=(
-                "https://github.com/HaujetZhao/CapsWriter-Offline/releases/download/models/Qwen3-ASR-1.7B-q4_k.zip",
+            urls=_github_release_urls(
+                "https://github.com/HaujetZhao/CapsWriter-Offline/releases/download/models/Qwen3-ASR-1.7B-q4_k.zip"
             ),
             archive_format="zip",
         ),
@@ -476,14 +489,25 @@ class ModelManager:
                     st.status = "downloading"
             self._download_one(spec, backend)
 
-    def _download_one(self, spec: AssetSpec, backend: str) -> None:
+    def _download_one(
+        self,
+        spec: AssetSpec,
+        backend: str,
+        on_progress_cb: Optional[Callable[[str, int, int], None]] = None,
+    ) -> bool:
         def _progress(done: int, total: int) -> None:
+            effective_total = total or (spec.approx_mb * 1024 * 1024)
             with self._lock:
                 st = self._states.get(spec.id)
                 if st:
                     st.downloaded_bytes = done
-                    st.total_bytes = total or (spec.approx_mb * 1024 * 1024)
+                    st.total_bytes = effective_total
                     st.updated_at = time.time()
+            if on_progress_cb is not None:
+                try:
+                    on_progress_cb(spec.id, done, effective_total)
+                except Exception:
+                    pass
 
         try:
             logger.info(f"[ModelManager] Starting download: {spec.id} ({spec.approx_mb} MB)")
@@ -521,6 +545,7 @@ class ModelManager:
                     self.on_asset_ready(spec.id)
                 except Exception:
                     pass
+            return True
         except Exception as e:
             logger.error(f"[ModelManager] Download failed for {spec.id}: {e}")
             with self._lock:
@@ -528,6 +553,104 @@ class ModelManager:
                 st.status = "error"
                 st.error = str(e)
                 self._states[spec.id] = st
+            return False
+
+    def download_recommended_sync(
+        self,
+        model_id: Optional[str] = None,
+        *,
+        settings_path: Optional[Path] = None,
+        on_asset_start: Optional[Callable[[AssetSpec], None]] = None,
+        on_progress: Optional[Callable[[str, int, int], None]] = None,
+    ) -> Dict[str, Any]:
+        """Synchronously download missing assets for the explicit, configured, or recommended ASR engine."""
+        from voiceflow.config import SETTINGS_PATH, load_config
+
+        hw = detect_hardware()
+        explicit = (model_id or "").strip().lower()
+        cfg_file = settings_path if settings_path is not None else SETTINGS_PATH
+        engine = explicit or (load_config(cfg_file).asr.engine if cfg_file.is_file() else hw.get("recommended_engine", "fun_asr_nano"))
+        if engine not in ("fun_asr_nano", "qwen3_asr", "sensevoice"):
+            raise ValueError(f"Unknown model id: {engine!r}")
+        backend = hw.get("recommended_llama_backend", "cpu")
+        catalog = self._catalog(backend)
+
+        missing = [
+            aid for aid in self.dependencies_for_engine(engine)
+            if not self.is_installed(aid, backend=backend if aid == "llama_runtime" else None)
+        ]
+        downloaded: List[str] = []
+        failed: List[str] = []
+        for aid in missing:
+            spec = catalog.get(aid)
+            if spec is None:
+                continue
+            with self._lock:
+                self._states[aid] = DownloadState(asset_id=aid, status="downloading")
+            if on_asset_start is not None:
+                on_asset_start(spec)
+            if self._download_one(spec, backend, on_progress_cb=on_progress):
+                downloaded.append(aid)
+            else:
+                failed.append(aid)
+
+        return {
+            "ok": not failed,
+            "engine": engine,
+            "backend": backend,
+            "already_ready": not missing,
+            "downloaded": downloaded,
+            "failed": failed,
+        }
 
     def shutdown(self) -> None:
         self._cancel.set()
+
+
+def _cli_main(argv: Optional[List[str]] = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Download recommended VoiceFlow models and runtime.")
+    parser.add_argument("--model", default="", help="ASR model ID (fun_asr_nano, qwen3_asr, sensevoice).")
+    parser.add_argument("--quiet", action="store_true")
+    args = parser.parse_args(argv)
+
+    last_t, dirty = [0.0], [False]
+
+    def _on_start(spec: AssetSpec) -> None:
+        if not args.quiet:
+            if dirty[0]:
+                print("", flush=True)
+                dirty[0] = False
+            print(f"  -> Downloading {spec.title} (~{spec.approx_mb} MB)...", flush=True)
+            last_t[0] = 0.0
+
+    def _on_progress(aid: str, done: int, total: int) -> None:
+        if args.quiet or (time.monotonic() - last_t[0] < 0.4):
+            return
+        last_t[0], dirty[0] = time.monotonic(), True
+        pct = f"{min(100.0, done * 100.0 / total):5.1f}% ({done / 1048576:.1f}/{total / 1048576:.1f} MB)" if total > 0 else f"{done / 1048576:.1f} MB"
+        print(f"\r     [{aid}] {pct}", end="", flush=True)
+
+    try:
+        res = ModelManager().download_recommended_sync(
+            model_id=args.model or None, on_asset_start=_on_start, on_progress=_on_progress,
+        )
+    except ValueError as e:
+        print(f"[ERROR] {e}", file=sys.stderr)
+        return 2
+
+    if not args.quiet:
+        if dirty[0]:
+            print("", flush=True)
+        if res["already_ready"]:
+            print(f"[OK] Model assets already ready ({res['engine']}, runtime={res['backend']}).")
+        elif res["ok"]:
+            print(f"[OK] Downloaded assets for {res['engine']} ({res['backend']}): {', '.join(res['downloaded'])}")
+        else:
+            print(f"[WARN] Failed to download: {', '.join(res['failed'])}", file=sys.stderr)
+    return 0 if res["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())

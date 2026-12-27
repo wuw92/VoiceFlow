@@ -22,7 +22,19 @@ cd VoiceFlow
 .\setup.bat
 ```
 
-双击桌面 **VoiceFlow** 图标启动：首次运行在设置页「识别模型」中点击 **下载并使用** 即可自动拉取适配本机硬件的模型与运行时。
+`setup.bat` 会自动优先使用 `uv` + `uv.lock`（无 `uv` 时回退官方 Python + `pip`）创建虚拟环境、生成桌面与开始菜单快捷方式，并自动拉取适配本机硬件的推荐模型与运行时（网络异常不阻断安装，启动后可在设置页断点续传；再次运行 `setup.bat` 可优雅停止旧实例并完成更新）。
+
+常用安装与卸载参数：
+
+```powershell
+.\setup.bat -Autostart             # 安装并开启登录 Windows 时自启
+.\setup.bat -SkipModels            # 跳过模型下载，稍后在设置页自选
+.\setup.bat -Model sensevoice      # 指定预下载模型（fun_asr_nano / qwen3_asr / sensevoice）
+.\uninstall.bat                    # 卸载快捷方式、自启项与 .venv（保留模型与个人配置）
+.\uninstall.bat -All               # 彻底清理（含模型、运行时与 %LOCALAPPDATA%\VoiceFlow）
+```
+
+双击桌面 **VoiceFlow** 图标即可启动（程序已在后台运行时再次双击会直接唤醒设置页）。如需自定义 GitHub Release 下载镜像，可设置环境变量 `VOICEFLOW_GITHUB_MIRROR`。
 
 ## 离线评测回放
 

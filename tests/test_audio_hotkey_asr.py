@@ -1,0 +1,300 @@
+# coding: utf-8
+"""Tests for FIR downsampling, Silero VAD, AudioCapture lifecycle, Hotkey state machine, and AsrWorker."""
+
+from __future__ import annotations
+
+import threading
+import time
+
+import numpy as np
+import pytest
+
+from voiceflow.asr.engine import AsrWorker, merge_transcript_segment
+from voiceflow.audio.capture import Downsample3xFIR
+from voiceflow.audio.vad import FRAME_SAMPLES, VadSegmenter
+from voiceflow.config import AppConfig, merge_config_patch
+from voiceflow.input.hotkey import HotkeyStateMachine
+
+
+class ScriptedVad:
+    def __init__(self, probs):
+        self._probs = list(probs)
+        self._i = 0
+
+    def reset(self):
+        self._i = 0
+
+    def speech_prob(self, frame_512):
+        if self._i < len(self._probs):
+            p = self._probs[self._i]
+            self._i += 1
+            return p
+        return 0.0
+
+
+def _pcm_frames(n_frames: int) -> np.ndarray:
+    return np.ones(n_frames * FRAME_SAMPLES, dtype=np.float32) * 0.08
+
+
+def test_fir_anti_aliasing_and_vad_preserves_tail_speech():
+    t = np.arange(4800, dtype=np.float32) / 48000.0
+    sig_12k = np.sin(2.0 * np.pi * 12000.0 * t).astype(np.float32)
+    sig_1k = np.sin(2.0 * np.pi * 1000.0 * t).astype(np.float32)
+    out_12k = Downsample3xFIR().process(sig_12k)
+    out_1k = Downsample3xFIR().process(sig_1k)
+    rms_12k = float(np.sqrt(np.mean(out_12k[30:] ** 2)))
+    rms_1k = float(np.sqrt(np.mean(out_1k[30:] ** 2)))
+    assert rms_1k > 0.65 and (rms_12k / rms_1k) < 0.05
+
+    # P0 regression: 6.0s speech + 224ms interior pause + 7.8s speech = 14.05s -> flush MUST keep 7.8s tail
+    probs = [0.95] * 188 + [0.02] * 7 + [0.95] * 244
+    vad = VadSegmenter(
+        vad=ScriptedVad(probs),
+        min_seg_sec=5.0,
+        max_seg_sec=14.0,
+        silence_ms=550,
+        trailing_min_seg_sec=5.0,
+        trailing_silence_ms=700,
+    )
+    segs = vad.push(_pcm_frames(len(probs)))
+    assert len(segs) == 1
+    tail = vad.flush()
+    assert tail.duration_sec >= 7.0
+
+
+def test_hotkey_state_machine_auto_hold_toggle():
+    # Auto tap -> locks toggle; second press -> stops
+    sm = HotkeyStateMachine(mode="auto", hold_threshold_sec=0.35)
+    assert sm.on_press(1.0) == "start"
+    assert sm.on_release(1.12) is None  # Short tap locks
+    assert sm.is_recording is True
+    assert sm.on_press(3.0) == "stop"
+    assert sm.on_release(3.1) is None
+    assert sm.is_recording is False
+
+    # Auto hold -> stops on release
+    assert sm.on_press(5.0) == "start"
+    assert sm.on_release(5.8) == "stop"
+    assert sm.is_recording is False
+
+    # Mouse x2 auto config maps cleanly without locking
+    cfg = merge_config_patch(AppConfig(), {"input": {"key": "x2", "mode": "auto"}})
+    assert cfg.input.input_type == "mouse" and cfg.input.mode == "auto"
+
+    # Regression: Right-Alt (0xA5) WM_SYSKEYDOWN/WM_SYSKEYUP handled directly inside win32_event_filter even when suppressed
+    from types import SimpleNamespace
+    from voiceflow.input.hotkey import HotkeyManager
+
+    events = []
+    ev_start = threading.Event()
+    ev_stop = threading.Event()
+    hk = HotkeyManager(
+        AppConfig().input,
+        on_start=lambda: (events.append("start"), ev_start.set()),
+        on_stop=lambda: (events.append("stop"), ev_stop.set()),
+        on_cancel=lambda: events.append("cancel"),
+        on_esc_interrupt=lambda: events.append("esc"),
+        is_busy_for_esc=lambda: False,
+    )
+    suppressed = []
+    hk._kb_listener = SimpleNamespace(suppress_event=lambda: suppressed.append(True), stop=lambda: None)
+    try:
+        hk._kb_event_filter(0x0104, SimpleNamespace(vkCode=0xA5))  # WM_SYSKEYDOWN Right Alt
+        assert ev_start.wait(timeout=2.0)
+        hk._kb_event_filter(0x0105, SimpleNamespace(vkCode=0xA5))  # WM_SYSKEYUP tap -> locks
+        hk._kb_event_filter(0x0104, SimpleNamespace(vkCode=0xA5))  # Second tap -> stops
+        assert ev_stop.wait(timeout=2.0)
+        assert events == ["start", "stop"] and len(suppressed) == 3
+    finally:
+        hk.stop()
+
+
+def test_asr_worker_exception_isolation_and_merge():
+    full, delta = merge_transcript_segment("今天我们讨论语音输入延迟", "语音输入延迟优化方案", overlap=0.6)
+    assert full == "今天我们讨论语音输入延迟优化方案" and delta == "优化方案"
+
+    full0, delta0 = merge_transcript_segment("hello", "world", overlap=0.0)
+    assert full0 == "hello world" and delta0 == "world"
+
+    calls = []
+
+    class FlakyEngine:
+        name = "flaky"
+
+        def transcribe(self, samples, *, context="", language="auto"):
+            calls.append(len(calls) + 1)
+            if len(calls) == 2:
+                raise RuntimeError("boom")
+            return f"第{len(calls)}句识别成功"
+
+        def update_hotwords(self, words):
+            pass
+
+        def close(self):
+            pass
+
+    worker = AsrWorker(engine_factory=lambda *a, **kw: FlakyEngine())
+    try:
+        worker.load_engine("flaky")
+        assert worker.wait_ready(timeout=3.0)
+
+        results = []
+        done_ev = threading.Event()
+        pcm = np.ones(8000, dtype=np.float32) * 0.1
+
+        for idx in range(3):
+            ev = threading.Event()
+
+            def _cb(r, e=ev):
+                results.append(r)
+                e.set()
+
+            worker.submit(
+                session_id=f"s{idx}",
+                samples=pcm,
+                overlap=0.0,
+                is_final=True,
+                context="",
+                language="auto",
+                cancel_event=threading.Event(),
+                on_result=_cb,
+            )
+            assert ev.wait(timeout=3.0)
+
+        assert "第1句" in results[0].raw_segment and results[0].error == ""
+        assert results[1].raw_segment == "" and "boom" in results[1].error
+        assert "第3句" in results[2].raw_segment and results[2].error == ""
+    finally:
+        worker.stop()
+
+
+def test_p0_real_installed_silero_vad_with_800_sample_blocks_and_silence_suppression():
+    """P0-01 + P1-03 + P1-04: Exercise actual installed silero_vad.onnx when present, and verify shared session reuse."""
+    from voiceflow import MODELS_DIR
+    from voiceflow.audio.vad import SileroOnnxVad, VadSegmenter
+
+    model_path = MODELS_DIR / "silero_vad.onnx"
+    if model_path.is_file():
+        vad1 = SileroOnnxVad(model_path)
+        vad2 = SileroOnnxVad(model_path)
+        # Verify shared ONNX session reuse (Top-4 perf: zero per-take ONNX reload!)
+        assert vad1._sess is vad2._sess
+        chunker = VadSegmenter(vad=vad1, min_seg_sec=5.0, max_seg_sec=14.0, silence_ms=550)
+
+        zero_block = np.zeros(800, dtype=np.float32)
+        emitted_sil = []
+        for _ in range(300):
+            emitted_sil.extend(chunker.push(zero_block))
+        tail_sil = chunker.flush()
+        assert len(emitted_sil) == 0
+        assert tail_sil.has_speech is False and tail_sil.samples.size == 0
+
+    # P1-04: Verify incoming overlap belongs to the NEXT segment (not the outgoing one!)
+    probs = [0.95] * 470
+    seg_chunker = VadSegmenter(vad=ScriptedVad(probs), min_seg_sec=5.0, max_seg_sec=14.0, hard_overlap=0.6)
+    segs = seg_chunker.push(_pcm_frames(470))
+    tail = seg_chunker.flush()
+    assert len(segs) == 1
+    assert segs[0].overlap_sec == 0.0
+    assert tail.has_speech is True and tail.overlap_sec >= 0.5
+
+
+def test_b1_5_audio_capture_stop_closes_outside_lock_without_deadlock():
+    """B1-5: AudioCapture.stop() detaches stream under lock and closes outside lock so callbacks cannot deadlock."""
+    from voiceflow.audio.capture import AudioCapture
+
+    cap = AudioCapture()
+    closed = threading.Event()
+
+    class CallbackBlockingStream:
+        def stop(self):
+            # Simulate PortAudio waiting for an in-flight audio callback that acquires cap._lock
+            ok = []
+            def _probe():
+                cap._on_stream_finished()
+                ok.append(True)
+            t = threading.Thread(target=_probe)
+            t.start()
+            t.join(timeout=1.5)
+            assert ok == [True], "Deadlock: AudioCapture.stop() held _lock while closing stream!"
+
+        def close(self):
+            closed.set()
+
+    cap._stream = CallbackBlockingStream()
+    cap.stop()
+    assert closed.is_set() and cap._stream is None
+
+
+def test_asr_worker_idle_vram_unload_and_auto_wake():
+    """Verify idle VRAM/RAM release frees engine cleanly and auto-reloads seamlessly on next dictation."""
+    loads = []
+    closes = []
+
+    class DummyEngine:
+        name = "qwen3_asr"
+        def transcribe(self, samples, *, context="", language="auto"):
+            return "唤醒后正常识别"
+        def update_hotwords(self, words): pass
+        def close(self):
+            closes.append(True)
+
+    def _factory(name, **kw):
+        loads.append(name)
+        return DummyEngine()
+
+    worker = AsrWorker(engine_factory=_factory)
+    try:
+        worker.set_idle_unload_seconds(0.25)
+        worker.load_engine("qwen3_asr", use_gpu=True)
+        assert worker.wait_ready(timeout=2.0)
+        assert worker.is_loaded_in_memory is True and len(loads) == 1
+
+        # Wait for idle timeout -> engine MUST close & release VRAM while is_ready stays True for auto-wake!
+        deadline = time.monotonic() + 2.5
+        while worker.is_loaded_in_memory and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert worker.is_loaded_in_memory is False
+        assert len(closes) == 1
+        assert worker.is_ready is True
+
+        # Next dictation automatically wakes & transcribes seamlessly!
+        got = []
+        ev = threading.Event()
+        worker.submit(
+            session_id="wake-1",
+            samples=np.ones(8000, dtype=np.float32) * 0.1,
+            overlap=0.0,
+            is_final=True,
+            context="",
+            language="auto",
+            cancel_event=threading.Event(),
+            on_result=lambda r: (got.append(r), ev.set()),
+        )
+        assert ev.wait(timeout=3.0)
+        assert len(loads) == 2 and got[0].raw_segment == "唤醒后正常识别"
+    finally:
+        worker.stop()
+
+
+def test_audio_capture_idle_auto_release_timer():
+    """Microphone automatically closes after idle_release_sec when no dictation is active."""
+    from voiceflow.audio.capture import AudioCapture
+
+    cap = AudioCapture(idle_release_sec=0.12)
+    closed = threading.Event()
+
+    class StubStream:
+        active = True
+        def stop(self):
+            self.active = False
+        def close(self):
+            closed.set()
+
+    cap._stream = StubStream()
+    cap._running = True
+    q = cap.begin_session()
+    assert q is not None
+    cap.end_session(q)
+    assert closed.wait(timeout=1.5)
+    assert cap._stream is None and cap._running is False

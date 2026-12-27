@@ -1073,8 +1073,15 @@ class DictationController:
                 hist_note = ""
                 self._schedule_correction_check(sess.take_id, sess.target, delivery.delivered_text or final_text)
             elif delivery.kept_in_clipboard:
-                hud_kind, hud_msg = "copied", "已复制，按 Ctrl+V 粘贴"
-                hist_note = "copied"
+                if delivery.reason == "uipi_elevated":
+                    hud_kind, hud_msg = "copied", "管理员窗口限制，已复制，请 Ctrl+V"
+                    hist_note = "uipi_elevated"
+                elif delivery.reason == "window_switched":
+                    hud_kind, hud_msg = "copied", "窗口已切换，内容已复制"
+                    hist_note = "copied"
+                else:
+                    hud_kind, hud_msg = "copied", "已复制，按 Ctrl+V 粘贴"
+                    hist_note = "copied"
             else:
                 hud_kind, hud_msg = "error", "未能粘贴，请从最近听写复制"
                 hist_note = "delivery_failed"

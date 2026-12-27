@@ -38,6 +38,7 @@ class TrayManager:
         self._on_copy_last = on_copy_last
         self._icon: Optional[pystray.Icon] = None
         self._lock = threading.Lock()
+        self._stop_requested = False
         self._last_color = "#F59E0B"
         self._last_title = "VoiceFlow — Starting..."
 
@@ -69,12 +70,15 @@ class TrayManager:
             pystray.MenuItem("Quit", lambda: self.stop()),
         )
         with self._lock:
+            if self._stop_requested:
+                return
             icon = pystray.Icon("VoiceFlow", _make_tray_icon(self._last_color), self._last_title, menu)
             self._icon = icon
         icon.run()
 
     def stop(self) -> None:
         with self._lock:
+            self._stop_requested = True
             if self._icon is not None:
                 try:
                     self._icon.stop()

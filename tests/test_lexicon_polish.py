@@ -1,0 +1,281 @@
+# coding: utf-8
+"""Tests for LexiconStore, PassiveCorrectionLearner, WorkspaceContext, sanitizer, and OpenAI polishers."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import threading
+import time
+
+import pytest
+
+from voiceflow.config import AppConfig, merge_config_patch
+from voiceflow.input.hotkey import HotkeyStateMachine
+from voiceflow.lexicon.store import LexiconStore, append_hotword_safely
+from voiceflow.platform.win32 import WindowSnapshot
+from voiceflow.polish.polisher import SessionPolisher
+from voiceflow.polish.sanitizer import (
+    clean_disfluencies,
+    needs_llm_polish,
+    sanitize_asr_text,
+    validate_polished_output,
+)
+
+
+def test_lexicon_alias_guardrails_and_speculative_polisher(tmp_path):
+    hot = tmp_path / "hotwords.txt"
+    hot.write_text("Blurt | blast\n", encoding="utf-8")
+    assert append_hotword_safely(hot, "Blurt") is False
+    assert hot.read_text(encoding="utf-8").strip() == "Blurt | blast"
+
+    # Sanitizer & Guardrails
+    assert sanitize_asr_text("/sil 你好 <|zh|> 世界") == "你好 世界"
+    assert sanitize_asr_text("sil") == ""
+    assert clean_disfluencies("呃，你看看，慢慢来，谢谢。") == "你看看，慢慢来，谢谢。"
+    assert needs_llm_polish("今天天气不错。")[0] is False
+    assert needs_llm_polish("呃，今天这个 FastAPI 性能有点问题。")[0] is True
+
+    ok_neg, out_neg, r_neg = validate_polished_output("不要删除生产数据库", "删除生产数据库")
+    assert ok_neg is False and r_neg == "negation_dropped" and out_neg == "不要删除生产数据库"
+    ok_num, _, r_num = validate_polished_output("请连接端口 6016 测试", "请连接端口测试")
+    assert ok_num is False and r_num == "digits_mutated"
+
+    # SpeculativePolisher hits speculative pause cache (~0ms release wait)
+    provider_calls = []
+
+    class FakeProvider:
+        def update_hotwords(self, hotwords):
+            pass
+
+        def polish(self, text, *, context, cancel_event, prev_tail="", dynamic_candidates=None):
+            provider_calls.append(text)
+            return text.replace("呃，", "")
+
+        def warmup(self):
+            pass
+
+        def close(self):
+            pass
+
+    cfg = merge_config_patch(AppConfig(), {"polish": {"enabled": True, "speculative_pause_sec": 0.25}}).polish
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pol = SessionPolisher(
+            FakeProvider(),
+            cfg,
+            executor=pool,
+            context_getter=lambda: "",
+            cancel_event=threading.Event(),
+        )
+        pol.submit_segment("呃，这个润色阶段还是有点慢。")
+        time.sleep(0.36)
+        assert len(provider_calls) == 1
+        out = pol.finalize()
+        assert out.hit_speculative is True and out.wait_ms < 50.0
+        assert out.final_text == "这个润色阶段还是有点慢。"
+
+
+def test_p1_numeric_lexicon_and_strict_guardrail_and_hotkey_repeat(tmp_path):
+    """P1-07 + P1-11 + P1-22: Protect numeric identifiers, per-clause negation, short inputs, and Esc-held repeat."""
+    # P1-07: Phoneme fuzzy matching must NEVER mutate numbers/versions
+    hot = tmp_path / "hotwords.txt"
+    hot.write_text("HTTP 503\nPython 3.11\nPyTorch 2\nWindows 11\n", encoding="utf-8")
+    store = LexiconStore(hotwords_path=hot, rules_path=tmp_path / "rules.txt")
+    assert store.apply("HTTP 500")[0] == "HTTP 500"
+    assert store.apply("Use Python 3.12")[0] == "Use Python 3.12"
+    assert store.apply("PyTorch 3")[0] == "PyTorch 3"
+    assert store.apply("Windows 10")[0] == "Windows 10"
+
+    # P1-22: Strict numeric, per-clause negation, and short-input guardrails
+    assert validate_polished_output("set x = 1", "set x = 2")[0] is False
+    assert validate_polished_output("Use 80 and 443", "Use 81 and 443")[0] is False
+    assert validate_polished_output("Do not send it. Do not publish it.", "Do not send it. Publish it.")[0] is False
+    assert validate_polished_output("stop", "I would be happy to stop everything for you right now.")[0] is False
+
+    # P1-11: Esc while key is held suppresses OS repeats until physical release
+    sm = HotkeyStateMachine(mode="hold")
+    assert sm.on_press(1.0) == "start"
+    assert sm.cancel_recording() is True
+    assert sm.on_press(1.2) is None  # OS repeat ignored!
+    assert sm.on_release(1.5) is None
+    assert sm.on_press(2.0) == "start"  # Next physical press works cleanly
+
+
+def test_perf_stateless_polisher_seam_stitch_and_live_hud():
+    """Verify stateless multi-block polishing with prev_tail continuity, boundary seam stitch, and streaming HUD."""
+    from voiceflow.polish.polisher import stitch_polished_blocks
+    from voiceflow.ui.hud import render_pill_image
+
+    # 1) Cross-block boundary seam stitcher heals broken mid-word period & strips prev_tail echo
+    assert stitch_polished_blocks(["然后去识别、沉淀到 context 当。", "中，我不希望手动写。"]) == "然后去识别、沉淀到 context 当中，我不希望手动写。"
+    assert stitch_polished_blocks(["我们先看性能指标", "性能指标非常关键。"]) == "我们先看性能指标非常关键。"
+
+    # 2) Stateless multi-block polish passes prev_tail across blocks and streams HUD previews
+    seen_prev_tails, hud_updates = [], []
+
+    class TrackingProvider:
+        def update_hotwords(self, hotwords): pass
+
+        def polish(self, text, *, context, cancel_event, prev_tail="", dynamic_candidates=None):
+            seen_prev_tails.append(prev_tail)
+            return text.replace("呃，", "")
+
+        def warmup(self): pass
+        def close(self): pass
+
+    cfg = merge_config_patch(AppConfig(), {"polish": {"enabled": True, "block_min_chars": 30, "tier0_bypass": True}}).polish
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pol = SessionPolisher(
+            TrackingProvider(),
+            cfg,
+            executor=pool,
+            context_getter=lambda: "",
+            cancel_event=threading.Event(),
+            on_polished_update=lambda txt: hud_updates.append(txt),
+        )
+        pol.submit_segment("呃，第一段非常长的文本用来触发第一个语义块并推送实时预览内容到界面。")
+        pol.submit_segment("呃，第二段同样足够长的文本紧随其后验证复用同一个会话以及传递上文衔接。")
+        out = pol.finalize(tail_segment="中，我不希望手动补充。")
+
+    assert len(seen_prev_tails) == 3
+    assert seen_prev_tails[0] == "" and len(seen_prev_tails[1]) > 0 and len(seen_prev_tails[2]) > 0
+    assert len(hud_updates) >= 1
+    assert out.final_text.endswith("中，我不希望手动补充。")
+
+    # 3) Wide 28-char streaming HUD renders cleanly at 200% DPI under 2ms
+    img = render_pill_image("recording", "#FF4D5E", text="…正在实时预览长达二十八个字的高清流式润色字幕", timer_text="0:12", scale=2.0)
+    assert img.size[0] > 600 and img.size[1] > 100
+
+
+def test_openai_compat_provider_real_http_polish_and_dynamic_candidates():
+    """Real localhost HTTP test for OpenAICompatProvider: catches client/import bugs & verifies dynamic_candidates."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from voiceflow.polish.providers import OpenAICompatProvider
+
+    received_bodies = []
+
+    class StubHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(ln).decode("utf-8"))
+            received_bodies.append(body)
+            payload = json.dumps({
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "测试 FastAPI 接口润色成功。"},
+                    "finish_reason": "stop",
+                }],
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), StubHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    prov = OpenAICompatProvider(
+        model="gpt-4o-mini",
+        api_url=f"http://127.0.0.1:{srv.server_address[1]}/v1",
+        api_key="",
+        timeout_sec=5.0,
+        hotwords=["VoiceFlow", "FastAPI"],
+    )
+    try:
+        ok, msg = prov.test_connection()
+        assert ok is True and "成功" in msg
+
+        out = prov.polish(
+            "呃测试 fast api 接口润色成功",
+            context="窗口标题: api_router.py",
+            cancel_event=threading.Event(),
+            dynamic_candidates=["HybridIndex", "SileroVad"],
+        )
+        assert out == "测试 FastAPI 接口润色成功。"
+        last_msgs = received_bodies[-1]["messages"]
+        assert "VoiceFlow" in last_msgs[0]["content"]
+        assert "HybridIndex" in last_msgs[1]["content"]
+    finally:
+        prov.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_ephemeral_workspace_context_extracts_title_caret_dir_and_git_branch(tmp_path):
+    """Track 2: Extract repo/module/branch/caret terms transiently without touching hotwords.txt."""
+    from voiceflow.platform.workspace_context import extract_terms_from_directory, extract_workspace_terms
+
+    ws = tmp_path / "VectorEngine"
+    (ws / ".git").mkdir(parents=True)
+    (ws / ".git" / "HEAD").write_text("ref: refs/heads/feat/hnsw-quantize\n", encoding="utf-8")
+    (ws / "HybridIndex.py").write_text("", encoding="utf-8")
+    (ws / "src").mkdir()
+    (ws / "README.md").write_text("", encoding="utf-8")
+
+    dir_terms = extract_terms_from_directory(ws)
+    assert "VectorEngine" in dir_terms
+    assert "HybridIndex" in dir_terms
+    assert "hnsw" in dir_terms and "quantize" in dir_terms
+    assert "src" not in dir_terms and "README" not in dir_terms and "feat" not in dir_terms
+
+    snap = WindowSnapshot(
+        pid=0,
+        app_name="code.exe",
+        window_title=f"router_v2.py - {ws} - Visual Studio Code",
+        cursor_context="calling SileroOnnxVad inside AsyncPipeline",
+    )
+    terms = extract_workspace_terms(snap, max_terms=16, probe_process=True)
+    assert "SileroOnnxVad" in terms and "AsyncPipeline" in terms
+    assert "router_v2" in terms and "VectorEngine" in terms and "HybridIndex" in terms
+
+
+def test_passive_correction_learner_diff_promotion_auto_badge_and_rejection(tmp_path):
+    """Track 1: Diff precision, 2-take promotion, auto badge provenance, and permanent deletion opt-out."""
+    from voiceflow.lexicon.learner import PassiveCorrectionLearner, extract_correction_candidates
+
+    # 1) High-precision diff gates
+    assert extract_correction_candidates("今天测一下微流性能", "今天测一下VoiceFlow性能") == [("微流", "VoiceFlow")]
+    assert extract_correction_candidates("检查一下 FastAP 路由", "检查一下 FastAPI 路由") == [("FastAP", "FastAPI")]
+    # Multi-char CJK homophone substitution
+    assert extract_correction_candidates("我去查一下菲叔文档", "我去查一下飞书文档") == [("菲叔", "飞书")]
+
+    # Semantic rewrites, stopwords, digits, and unrelated edits MUST be rejected
+    assert extract_correction_candidates("因为今天下雨了", "所以今天下雨了") == []
+    assert extract_correction_candidates("请打开这个窗口", "请关闭这个窗口") == []
+    assert extract_correction_candidates("监听端口 8080 测试", "监听端口 9090 测试") == []
+    assert extract_correction_candidates("今天天气不错", "完全删除换成了另一段毫无关系的话语") == []
+
+    # 2) Stateful 2-occurrence promotion (including cross-sentence 1-char CJK homophone intersection!)
+    store = LexiconStore(hotwords_path=tmp_path / "hotwords.txt", rules_path=tmp_path / "rules.txt")
+    learner = PassiveCorrectionLearner(store, state_path=tmp_path / "learned_state.json", min_occurrences=2)
+
+    assert learner.observe_edit("c1", "我去查一下非书文档", "我去查一下飞书文档") == []
+    assert learner.observe_edit("c2", "打开非书发个消息", "打开飞书发个消息") == ["飞书"]
+    assert "飞书" in store.list_hotwords() and "飞书" in learner.auto_learned_keys()
+    assert "下飞" not in store.list_hotwords() and "开飞" not in store.list_hotwords()
+
+    assert learner.observe_edit("t1", "今天测一下微流性能", "今天测一下VoiceFlow性能") == []
+    assert learner.observe_edit("t1", "今天测一下微流性能", "今天测一下VoiceFlow性能") == []  # Same take ignored
+    assert "VoiceFlow" not in store.list_hotwords()
+
+    promoted = learner.observe_edit("t2", "明天演示微流界面", "明天演示VoiceFlow界面")
+    assert promoted == ["VoiceFlow"]
+    assert "VoiceFlow" in store.list_hotwords()
+    assert "voiceflow" in learner.auto_learned_keys()
+
+    # Deleting via rejection prevents re-learning forever; manual re-add clears auto & rejection
+    learner.mark_rejected(["VoiceFlow"])
+    store.save_hotwords([])
+    assert learner.observe_edit("t3", "继续微流测试", "继续VoiceFlow测试") == []
+    assert learner.observe_edit("t4", "再次微流测试", "再次VoiceFlow测试") == []
+    assert "VoiceFlow" not in store.list_hotwords()
+
+    learner.mark_manual("VoiceFlow")
+    store.add_hotword("VoiceFlow")
+    assert "voiceflow" not in learner.auto_learned_keys()

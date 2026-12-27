@@ -1,35 +1,40 @@
 # coding: utf-8
-"""Generate Desktop and Start Menu shortcuts pointing to VoiceFlow .venv pythonw.exe app.pyw."""
+"""Create VoiceFlow shortcuts in the user's Desktop and Start Menu folders."""
 
 from __future__ import annotations
 
+import argparse
+import os
 from pathlib import Path
 import subprocess
-
-ROOT = Path(__file__).resolve().parent.parent
-PYTHONW = ROOT / ".venv" / "Scripts" / "pythonw.exe"
-APP_PYW = ROOT / "app.pyw"
-
-
-def _create_lnk(lnk_path: Path) -> None:
-    ps = (
-        f'$s = (New-Object -ComObject WScript.Shell).CreateShortcut("{lnk_path}"); '
-        f'$s.TargetPath = "{PYTHONW}"; '
-        f'$s.Arguments = \'"{APP_PYW}"\'; '
-        f'$s.WorkingDirectory = "{ROOT}"; '
-        f'$s.Description = "VoiceFlow Local Voice Dictation"; '
-        f'$s.Save()'
-    )
-    subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=True)
+import sys
 
 
 def main() -> None:
-    desktop = Path.home() / "Desktop" / "VoiceFlow.lnk"
-    start_menu = Path.home() / "AppData" / "Roaming" / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "VoiceFlow.lnk"
-    for target in (desktop, start_menu):
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _create_lnk(target)
-        print(f"[OK] Created shortcut: {target}")
+    repo_pythonw = Path(__file__).resolve().parents[1] / ".venv" / "Scripts" / "pythonw.exe"
+    default = repo_pythonw if repo_pythonw.is_file() else Path(sys.executable).with_name("pythonw.exe")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pythonw", type=Path, default=default)
+    pythonw = parser.parse_args().pythonw.absolute()
+
+    ps = """
+$ErrorActionPreference = 'Stop'
+$shell = New-Object -ComObject WScript.Shell
+foreach ($folder in 'DesktopDirectory', 'Programs') {
+    $path = Join-Path ([Environment]::GetFolderPath($folder)) 'VoiceFlow.lnk'
+    $link = $shell.CreateShortcut($path)
+    $link.TargetPath = $env:VOICEFLOW_PYTHONW
+    $link.Arguments = '-m voiceflow'
+    $link.WorkingDirectory = Split-Path -Parent $env:VOICEFLOW_PYTHONW
+    $link.Description = 'VoiceFlow Local Voice Dictation'
+    $link.Save()
+}
+"""
+    subprocess.run(
+        ["powershell", "-NoProfile", "-Command", ps],
+        env={**os.environ, "VOICEFLOW_PYTHONW": str(pythonw)},
+        check=True,
+    )
 
 
 if __name__ == "__main__":

@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import runpy
+import sys
 import threading
+from unittest.mock import MagicMock
 import uuid
 
 import numpy as np
@@ -17,9 +20,40 @@ from voiceflow.platform.win32 import (
     extract_asr_context_terms,
     format_text_for_app,
     is_process_elevated,
+    set_windows_autostart,
     signal_named_event,
 )
 from voiceflow.storage.eval_ring import EvalRingStore, EvalSampleMeta
+
+
+def test_asset_directories_follow_data_dir_unless_overridden(tmp_path, monkeypatch):
+    monkeypatch.setenv("VOICEFLOW_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("VOICEFLOW_MODELS_DIR", raising=False)
+    monkeypatch.delenv("VOICEFLOW_RUNTIME_DIR", raising=False)
+    paths = runpy.run_module("voiceflow.__init__")
+    assert paths["DATA_DIR"] == tmp_path
+    assert paths["MODELS_DIR"] == tmp_path / "models"
+    assert paths["RUNTIME_DIR"] == tmp_path / "runtime"
+
+    monkeypatch.setenv("VOICEFLOW_MODELS_DIR", str(tmp_path / "custom models"))
+    monkeypatch.setenv("VOICEFLOW_RUNTIME_DIR", str(tmp_path / "custom runtime"))
+    paths = runpy.run_module("voiceflow.__init__")
+    assert paths["MODELS_DIR"] == tmp_path / "custom models"
+    assert paths["RUNTIME_DIR"] == tmp_path / "custom runtime"
+
+
+def test_windows_autostart_uses_windowless_module_entry(tmp_path, monkeypatch):
+    registry = MagicMock()
+    monkeypatch.setitem(sys.modules, "winreg", registry)
+    app = tmp_path / "Program Files"
+    monkeypatch.setattr(sys, "executable", str(app / "python.exe"))
+    assert set_windows_autostart(True)
+    key = registry.OpenKey.return_value.__enter__.return_value
+    registry.SetValueEx.assert_called_once_with(
+        key, "VoiceFlow", 0, registry.REG_SZ, f'"{app / "pythonw.exe"}" -m voiceflow'
+    )
+    assert set_windows_autostart(False)
+    registry.DeleteValue.assert_called_once_with(key, "VoiceFlow")
 
 
 def test_config_persistence_presets_and_vulkan_catalog(tmp_path):

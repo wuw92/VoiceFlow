@@ -592,7 +592,7 @@ class ClipboardPasteDeliverer:
 
 # ==================== Windows HKCU Autostart ====================
 
-def set_windows_autostart(enabled: bool, app_pyw: Path) -> bool:
+def set_windows_autostart(enabled: bool) -> bool:
     """Register or remove VoiceFlow under HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run."""
     if os.name != "nt":
         return False
@@ -603,9 +603,7 @@ def set_windows_autostart(enabled: bool, app_pyw: Path) -> bool:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as k:
             if enabled:
                 pythonw = Path(sys.executable).with_name("pythonw.exe")
-                if not pythonw.is_file():
-                    pythonw = Path(sys.executable)
-                cmd = f'"{pythonw}" "{app_pyw.resolve()}"'
+                cmd = f'"{pythonw}" -m voiceflow'
                 winreg.SetValueEx(k, "VoiceFlow", 0, winreg.REG_SZ, cmd)
             else:
                 try:

@@ -17,7 +17,7 @@ import uuid
 
 import numpy as np
 
-from voiceflow import MODELS_DIR, ROOT_DIR
+from voiceflow import MODELS_DIR
 from voiceflow.asr.engine import AsrChunkResult, AsrWorker, merge_transcript_segment
 from voiceflow.audio.capture import AudioCapture
 from voiceflow.audio.vad import VadSegmenter, create_vad
@@ -613,7 +613,7 @@ class DictationController:
             self._reconcile_components(force_cfg=new_cfg)
 
             if new_cfg.ui.autostart != old_cfg.ui.autostart:
-                if not set_windows_autostart(new_cfg.ui.autostart, ROOT_DIR / "app.pyw"):
+                if not set_windows_autostart(new_cfg.ui.autostart):
                     raise RuntimeError("无法写入 Windows 开机启动项")
 
             if new_cfg.storage.history_max_items != old_cfg.storage.history_max_items:

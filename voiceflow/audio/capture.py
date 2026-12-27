@@ -16,6 +16,27 @@ import sounddevice as sd
 from voiceflow.logging_setup import logger
 
 
+def select_active_mono(indata: np.ndarray, *, preferred_ch: int = 0) -> tuple[np.ndarray, int]:
+    """
+    Extract mono float32 audio with AC-RMS active-channel latching.
+    If the currently preferred channel is dead/muted (including DC-offset dead channels on DualSense/XLR)
+    while another channel carries real speech, switch and latch onto the active channel without per-frame hopping.
+    """
+    if indata.size == 0:
+        return np.empty(0, dtype=np.float32), preferred_ch
+    if indata.ndim == 1 or indata.shape[1] == 1:
+        return indata.reshape(-1).copy(), 0
+    n_ch = indata.shape[1]
+    cur = preferred_ch if 0 <= preferred_ch < n_ch else 0
+    centered = indata - np.mean(indata, axis=0, keepdims=True)
+    rms = np.sqrt(np.mean(centered * centered, axis=0))
+    best_idx = int(np.argmax(rms))
+    best_rms = float(rms[best_idx])
+    if best_rms >= 1e-3 and float(rms[cur]) < best_rms * 0.25:
+        cur = best_idx
+    return indata[:, cur].copy(), cur
+
+
 class Downsample3xFIR:
     """Stateful 27-tap Hamming-windowed Sinc low-pass FIR + 3x decimation (48kHz -> 16kHz)."""
 
@@ -68,6 +89,7 @@ class AudioCapture:
 
         self._stream: Optional[sd.InputStream] = None
         self._sample_rate: int = 16000
+        self._active_ch: int = 0
         self._fir = Downsample3xFIR()
         self._lock = threading.Lock()
         self._preroll: deque[np.ndarray] = deque(maxlen=max(2, self._preroll_ms // 50))
@@ -149,32 +171,49 @@ class AudioCapture:
             return True
         self.stop()
         dev_idx = self._resolve_device()
-        for rate in (16000, 48000):
-            try:
-                blocksize = int(rate * 0.05)  # 50ms frame
-                self._fir.reset()
-                self._last_callback_at = 0.0
-                stream = sd.InputStream(
-                    samplerate=rate,
-                    blocksize=blocksize,
-                    device=dev_idx,
-                    channels=1,
-                    dtype="float32",
-                    callback=self._callback,
-                    finished_callback=self._on_stream_finished,
-                )
-                stream.start()
-                self._stream = stream
-                self._sample_rate = rate
-                self._running = True
-                dev_info = sd.query_devices(dev_idx if dev_idx is not None else sd.default.device[0])
-                logger.info(
-                    f"[AudioCapture] Resident stream started: device='{dev_info.get('name', 'default')}', "
-                    f"rate={rate}Hz, block={blocksize}, preroll={self._preroll_ms}ms"
-                )
-                return True
-            except Exception as e:
-                logger.warning(f"[AudioCapture] Open stream at {rate}Hz failed: {e}")
+        dev_info: dict = {}
+        try:
+            queried = sd.query_devices(dev_idx, kind="input")
+            if isinstance(queried, dict):
+                dev_info = queried
+        except Exception:
+            pass
+        max_ch = int(dev_info.get("max_input_channels", 1) or 1)
+        ch_candidates = (2, 1) if max_ch >= 2 else (1,)
+
+        for ch in ch_candidates:
+            for rate in (16000, 48000):
+                stream: Optional[sd.InputStream] = None
+                try:
+                    blocksize = int(rate * 0.05)  # 50ms frame
+                    self._fir.reset()
+                    self._active_ch = 0
+                    self._last_callback_at = 0.0
+                    stream = sd.InputStream(
+                        samplerate=rate,
+                        blocksize=blocksize,
+                        device=dev_idx,
+                        channels=ch,
+                        dtype="float32",
+                        callback=self._callback,
+                        finished_callback=self._on_stream_finished,
+                    )
+                    stream.start()
+                    self._stream = stream
+                    self._sample_rate = rate
+                    self._running = True
+                    logger.info(
+                        f"[AudioCapture] Resident stream started: device='{dev_info.get('name', 'default')}', "
+                        f"rate={rate}Hz, ch={ch}, block={blocksize}, preroll={self._preroll_ms}ms"
+                    )
+                    return True
+                except Exception as e:
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+                    logger.warning(f"[AudioCapture] Open stream at {rate}Hz ch={ch} failed: {e}")
         logger.error("[AudioCapture] Failed to open microphone at both 16kHz and 48kHz")
         return False
 
@@ -273,7 +312,7 @@ class AudioCapture:
     def _callback(self, indata: np.ndarray, frames: int, time_info, status) -> None:
         try:
             self._last_callback_at = time.monotonic()
-            mono = indata[:, 0].copy() if indata.ndim > 1 else indata.reshape(-1).copy()
+            mono, self._active_ch = select_active_mono(indata, preferred_ch=self._active_ch)
             pcm16k = self._fir.process(mono) if self._sample_rate == 48000 else mono
 
             level_cb = None

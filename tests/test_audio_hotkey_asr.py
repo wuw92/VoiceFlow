@@ -7,7 +7,6 @@ import threading
 import time
 
 import numpy as np
-import pytest
 
 from voiceflow.asr.engine import AsrWorker, merge_transcript_segment
 from voiceflow.audio.capture import Downsample3xFIR
@@ -298,3 +297,81 @@ def test_audio_capture_idle_auto_release_timer():
     cap.end_session(q)
     assert closed.wait(timeout=1.5)
     assert cap._stream is None and cap._running is False
+
+
+def test_audio_capture_stereo_active_channel_selection_and_fallback(monkeypatch):
+    """Stereo mic with dead/DC-offset ch0 latches onto ch1; start() prefers 2ch across rates, closes failed streams, and handles missing default device."""
+    from voiceflow.audio.capture import AudioCapture, select_active_mono
+
+    sig = np.linspace(-0.2, 0.2, 800, dtype=np.float32)
+    dead_dc = np.full(800, 0.005, dtype=np.float32)  # DC-offset dead channel
+
+    # 1) Mono & empty passthrough
+    out1, ch1 = select_active_mono(sig)
+    assert np.allclose(out1, sig) and ch1 == 0
+    out2, ch2 = select_active_mono(sig[:, None])
+    assert np.allclose(out2, sig) and ch2 == 0
+    out_empty, ch_empty = select_active_mono(np.empty((0, 2), dtype=np.float32), preferred_ch=1)
+    assert out_empty.size == 0 and ch_empty == 1
+
+    # 2) DC-offset dead ch0 + live ch1 -> latches ch1 at full amplitude; stays latched during quiet frame
+    out_s, latched = select_active_mono(np.column_stack([dead_dc, sig]), preferred_ch=0)
+    assert np.allclose(out_s, sig) and latched == 1
+    quiet_frame = np.column_stack([np.full(800, 2e-4, dtype=np.float32), np.full(800, 1e-4, dtype=np.float32)])
+    _, still_latched = select_active_mono(quiet_frame, preferred_ch=latched)
+    assert still_latched == 1
+
+    # 3) Balanced stereo -> stays on ch0 (no phase cancellation)
+    out_b, ch_b = select_active_mono(np.column_stack([sig, -sig]), preferred_ch=0)
+    assert np.allclose(out_b, sig) and ch_b == 0
+
+    # 4) start() tries (16000, 2) -> (48000, 2) before degrading to 1ch, and closes stream if start() fails
+    attempts = []
+    closed_count = [0]
+
+    class DummyStream:
+        def __init__(self, fail_start: bool):
+            self.active = False
+            self._fail = fail_start
+        def start(self):
+            if self._fail:
+                raise RuntimeError("start failed")
+            self.active = True
+        def stop(self):
+            self.active = False
+        def close(self):
+            closed_count[0] += 1
+
+    def fake_input_stream(*, samplerate, blocksize, device, channels, dtype, callback, finished_callback):
+        attempts.append((samplerate, channels))
+        if channels == 2 and samplerate == 16000:
+            return DummyStream(fail_start=True)
+        return DummyStream(fail_start=False)
+
+    monkeypatch.setattr("sounddevice.query_devices", lambda *a, **kw: {"name": "DualSense", "max_input_channels": 2})
+    monkeypatch.setattr("sounddevice.InputStream", fake_input_stream)
+
+    cap = AudioCapture()
+    try:
+        assert cap.start() is True
+        assert attempts == [(16000, 2), (48000, 2)]
+        assert closed_count[0] == 1  # Failed 16kHz 2ch stream was properly closed!
+
+        # 5) End-to-end _callback with stereo (2400, 2) @ 48kHz downsamples active ch1 to mono 16kHz and updates level
+        q = cap.begin_session()
+        assert q is not None
+        sig48 = np.sin(2.0 * np.pi * 440.0 * np.arange(2400, dtype=np.float32) / 48000.0) * 0.2
+        cap._callback(np.column_stack([np.full(2400, 0.005, dtype=np.float32), sig48]), 2400, None, None)
+        cap.end_session(q)
+        chunk = q.get_nowait()
+        assert chunk is not None and chunk.ndim == 1 and len(chunk) == 800
+        assert float(np.sqrt(np.mean(chunk ** 2))) > 0.05
+        assert cap.current_level > 0.2
+    finally:
+        cap.stop()
+
+    # 6) Non-dict return from query_devices (e.g. DeviceList when no default device) never crashes with AttributeError
+    monkeypatch.setattr("sounddevice.query_devices", lambda *a, **kw: [])
+    monkeypatch.setattr("sounddevice.InputStream", lambda **kw: (_ for _ in ()).throw(RuntimeError("no device")))
+    cap2 = AudioCapture()
+    assert cap2.start() is False

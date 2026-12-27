@@ -9,13 +9,18 @@ from pathlib import Path
 import re
 import threading
 import time
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from pypinyin import Style, pinyin
 
 from voiceflow import DATA_DIR
 from voiceflow.lexicon.store import LexiconStore, parse_hotword_primary
 from voiceflow.logging_setup import logger
+from voiceflow.platform.win32 import (
+    WindowSnapshot,
+    get_foreground_window_info,
+    read_caret_window_text,
+)
 
 DEFAULT_LEARNED_STATE_PATH = DATA_DIR / "learned_state.json"
 
@@ -425,3 +430,155 @@ class PassiveCorrectionLearner:
                 promoted.append(term)
                 logger.info(f"[Learner] Auto-learned hotword after {self._min_occurrences} corrections: {term!r}")
         return promoted
+
+
+class PostPasteObserver:
+    """
+    Passive settled-edit observer (zero keylogging):
+    - Samples caret text at 5s and 12s after paste.
+    - When an edit is detected, waits 2s for text stability (two identical consecutive reads)
+      so half-typed words are never captured.
+    - Performs a final non-blocking check if the next dictation starts in the same window within 60s.
+    """
+
+    def __init__(
+        self,
+        learner: PassiveCorrectionLearner,
+        *,
+        is_busy: Callable[[], bool] = lambda: False,
+        get_foreground: Callable[[], Tuple[int, int, str, str]] = get_foreground_window_info,
+        read_caret: Callable[..., str] = read_caret_window_text,
+        first_delay_sec: float = 5.0,
+        second_delay_sec: float = 7.0,
+        settle_delay_sec: float = 2.0,
+        flush_window_sec: float = 60.0,
+    ):
+        self._learner = learner
+        self._is_busy = is_busy
+        self._get_foreground = get_foreground
+        self._read_caret = read_caret
+        self._first_delay = float(first_delay_sec)
+        self._second_delay = float(second_delay_sec)
+        self._settle_delay = float(settle_delay_sec)
+        self._flush_window = float(flush_window_sec)
+        self._lock = threading.Lock()
+        self._timer: Optional[threading.Timer] = None
+        self._pending: Optional[Dict[str, Any]] = None
+        self._stopped = threading.Event()
+
+    def _arm_locked(self, state: Dict[str, Any], delay_sec: float) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+        t = threading.Timer(delay_sec, self._probe, args=(state,))
+        t.daemon = True
+        self._timer = t
+        t.start()
+
+    def schedule(self, take_id: str, target: WindowSnapshot, delivered_text: str) -> None:
+        if self._stopped.is_set() or target.is_elevated or not target.hwnd or not target.pid:
+            return
+        clean = (delivered_text or "").strip()
+        if not (4 <= len(clean) <= 220):
+            return
+
+        state: Dict[str, Any] = {
+            "take_id": take_id,
+            "target": target,
+            "delivered": clean,
+            "created_at": time.monotonic(),
+            "phase": "first",  # "first" (5s) -> "second" (12s) -> "settle" (2s debounce)
+            "prev_text": "",
+            "settle_tries": 0,
+        }
+        with self._lock:
+            self._pending = state
+            self._arm_locked(state, self._first_delay)
+
+    def cancel(self, *, flush_for_target: Optional[WindowSnapshot] = None) -> None:
+        """
+        Cancel any pending timer. If flush_for_target matches the same window within flush_window_sec,
+        run one final non-blocking observation before starting the next dictation.
+        """
+        to_flush: Optional[Dict[str, Any]] = None
+        with self._lock:
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+            pending = self._pending
+            self._pending = None
+            if (
+                flush_for_target is not None
+                and pending is not None
+                and not self._stopped.is_set()
+                and (time.monotonic() - float(pending["created_at"])) <= self._flush_window
+                and flush_for_target.hwnd == pending["target"].hwnd
+                and flush_for_target.pid == pending["target"].pid
+            ):
+                to_flush = pending
+
+        if to_flush is not None:
+            def _flush_once(p: Dict[str, Any] = to_flush) -> None:
+                try:
+                    t: WindowSnapshot = p["target"]
+                    after_text = self._read_caret(t.hwnd, t.pid, timeout=0.14)
+                    if after_text:
+                        self._learner.observe_edit(p["take_id"], p["delivered"], after_text)
+                except Exception as e:
+                    logger.debug(f"[Learner] Pre-next-take flush skipped: {e}")
+
+            threading.Thread(target=_flush_once, daemon=True, name="vf-learn-flush").start()
+
+    def stop(self) -> None:
+        self._stopped.set()
+        self.cancel()
+
+    def _probe(self, st: Dict[str, Any]) -> None:
+        if self._stopped.is_set() or self._is_busy():
+            return
+        with self._lock:
+            if self._pending is not st:
+                return
+        try:
+            tgt: WindowSnapshot = st["target"]
+            cur_hwnd, cur_pid, _, _ = self._get_foreground()
+            if cur_hwnd != tgt.hwnd or cur_pid != tgt.pid:
+                with self._lock:
+                    if self._pending is st:
+                        self._pending = None
+                return
+
+            after_text = self._read_caret(tgt.hwnd, tgt.pid, timeout=0.14)
+            if not after_text:
+                with self._lock:
+                    if self._pending is st:
+                        self._pending = None
+                return
+
+            if st["delivered"] in after_text:
+                with self._lock:
+                    if self._pending is st:
+                        if st["phase"] == "first":
+                            st["phase"] = "second"
+                            self._arm_locked(st, self._second_delay)
+                        else:
+                            self._pending = None
+                return
+
+            if st["phase"] == "settle" and after_text == st["prev_text"]:
+                with self._lock:
+                    if self._pending is st:
+                        self._pending = None
+                self._learner.observe_edit(st["take_id"], st["delivered"], after_text)
+                return
+
+            with self._lock:
+                if self._pending is st:
+                    if int(st["settle_tries"]) < 3:
+                        st["phase"] = "settle"
+                        st["prev_text"] = after_text
+                        st["settle_tries"] = int(st["settle_tries"]) + 1
+                        self._arm_locked(st, self._settle_delay)
+                    else:
+                        self._pending = None
+        except Exception as e:
+            logger.debug(f"[Learner] Post-paste probe skipped: {e}")

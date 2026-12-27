@@ -570,23 +570,21 @@ def test_oss_privacy_key_isolation_and_masked_web_state(tmp_path, monkeypatch):
         ctl.stop()
 
 
-def test_controller_learner_flush_on_next_dictation_in_same_window(tmp_path, monkeypatch):
+def test_controller_learner_flush_on_next_dictation_in_same_window(tmp_path):
     """Next dictation in the same window within 60s triggers final observation for pending edit."""
     observed = []
     ev = threading.Event()
-    monkeypatch.setattr("voiceflow.controller.read_caret_window_text", lambda hwnd, pid, timeout=0.14: "今天测一下VoiceFlow性能")
 
     ctl = DictationController(cfg=AppConfig(), models_dir=tmp_path / "m", enable_hw_io=False)
-    ctl._enable_hw_io = True  # Allow _schedule_correction_check without opening real audio/hooks
+    ctl.post_paste_observer._read_caret = lambda hwnd, pid, timeout=0.14: "今天测一下VoiceFlow性能"
     ctl.learner.observe_edit = lambda tid, d, a: (observed.append((tid, d, a)), ev.set()) or []
     try:
         target = WindowSnapshot(hwnd=12345, pid=6789, app_name="code.exe", window_title="app.py", is_elevated=False)
-        ctl._schedule_correction_check("take-1", target, "今天测一下微流性能")
-        ctl._cancel_learn_timer(flush_for_target=target)
+        ctl.post_paste_observer.schedule("take-1", target, "今天测一下微流性能")
+        ctl.post_paste_observer.cancel(flush_for_target=target)
         assert ev.wait(timeout=2.0)
         assert observed == [("take-1", "今天测一下微流性能", "今天测一下VoiceFlow性能")]
     finally:
-        ctl._enable_hw_io = False
         ctl.stop()
 
 

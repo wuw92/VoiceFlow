@@ -23,7 +23,7 @@ from voiceflow.audio.capture import AudioCapture
 from voiceflow.audio.vad import VadSegmenter, create_vad
 from voiceflow.config import AppConfig, SUPPORTED_ENGINES, derive_engine_policy, load_config, merge_config_patch, save_config
 from voiceflow.input.hotkey import HotkeyManager
-from voiceflow.lexicon.learner import PassiveCorrectionLearner
+from voiceflow.lexicon.learner import PassiveCorrectionLearner, PostPasteObserver
 from voiceflow.lexicon.store import LexiconStore, parse_hotword_primary
 from voiceflow.logging_setup import logger
 from voiceflow.models_manager import ModelManager
@@ -33,8 +33,6 @@ from voiceflow.platform.win32 import (
     WindowSnapshot,
     capture_window_identity_fast,
     enrich_snapshot_with_uia,
-    get_foreground_window_info,
-    read_caret_window_text,
     set_clipboard_text,
     set_windows_autostart,
 )
@@ -147,11 +145,11 @@ class DictationController:
         self.asr = AsrWorker(models_dir=models_dir, on_status=self._emit_status)
         self.lexicon = LexiconStore(on_hotwords_changed=self._on_hotwords_changed)
         self.learner = PassiveCorrectionLearner(self.lexicon)
+        self.post_paste_observer = PostPasteObserver(
+            self.learner,
+            is_busy=lambda: self._recording_session is not None,
+        )
         self.hud = StatusHUD(enabled=initial_cfg.ui.hud_enabled and enable_hw_io)
-
-        self._learn_lock = threading.Lock()
-        self._learn_timer: Optional[threading.Timer] = None
-        self._learn_pending: Optional[Dict[str, Any]] = None
 
         self._session_lock = threading.Lock()
         self._delivery_cond = threading.Condition(self._session_lock)
@@ -412,129 +410,6 @@ class DictationController:
 
         return missing
 
-    def _cancel_learn_timer(self, *, flush_for_target: Optional[WindowSnapshot] = None) -> None:
-        """
-        Cancel any pending timer. If flush_for_target matches the same window within 60s,
-        run one final non-blocking observation before starting the next dictation.
-        """
-        to_flush: Optional[Dict[str, Any]] = None
-        with self._learn_lock:
-            if self._learn_timer is not None:
-                self._learn_timer.cancel()
-                self._learn_timer = None
-            pending = self._learn_pending
-            self._learn_pending = None
-            if (
-                flush_for_target is not None
-                and pending is not None
-                and not self._shutting_down.is_set()
-                and (time.monotonic() - float(pending["created_at"])) <= 60.0
-                and flush_for_target.hwnd == pending["target"].hwnd
-                and flush_for_target.pid == pending["target"].pid
-            ):
-                to_flush = pending
-
-        if to_flush is not None:
-            def _flush_once(p: Dict[str, Any] = to_flush) -> None:
-                try:
-                    t: WindowSnapshot = p["target"]
-                    after_text = read_caret_window_text(t.hwnd, t.pid, timeout=0.14)
-                    if after_text:
-                        self.learner.observe_edit(p["take_id"], p["delivered"], after_text)
-                except Exception as e:
-                    logger.debug(f"[Learner] Pre-next-take flush skipped: {e}")
-
-            threading.Thread(target=_flush_once, daemon=True, name="vf-learn-flush").start()
-
-    def _schedule_correction_check(self, take_id: str, target: WindowSnapshot, delivered_text: str) -> None:
-        """
-        Passive settled-edit observer (zero keylogging):
-        - Samples caret text at 5s and 12s after paste.
-        - When an edit is detected, waits 2s for text stability (two identical consecutive reads)
-          so half-typed words are never captured.
-        - Also performs a final check if the next dictation starts in the same window within 60s.
-        """
-        if not self._enable_hw_io or target.is_elevated or not target.hwnd or not target.pid:
-            return
-        clean = (delivered_text or "").strip()
-        if not (4 <= len(clean) <= 220):
-            return
-
-        state: Dict[str, Any] = {
-            "take_id": take_id,
-            "target": target,
-            "delivered": clean,
-            "created_at": time.monotonic(),
-            "phase": "first",      # "first" (5s) -> "second" (12s) -> "settle" (2s debounce)
-            "prev_text": "",
-            "settle_tries": 0,
-        }
-
-        def _arm_locked(delay_sec: float) -> None:
-            if self._learn_timer is not None:
-                self._learn_timer.cancel()
-            t = threading.Timer(delay_sec, _probe, args=(state,))
-            t.daemon = True
-            self._learn_timer = t
-            t.start()
-
-        def _probe(st: Dict[str, Any]) -> None:
-            if self._shutting_down.is_set() or self._recording_session is not None:
-                return
-            with self._learn_lock:
-                if self._learn_pending is not st:
-                    return
-            try:
-                tgt: WindowSnapshot = st["target"]
-                cur_hwnd, cur_pid, _, _ = get_foreground_window_info()
-                if cur_hwnd != tgt.hwnd or cur_pid != tgt.pid:
-                    with self._learn_lock:
-                        if self._learn_pending is st:
-                            self._learn_pending = None
-                    return
-
-                after_text = read_caret_window_text(tgt.hwnd, tgt.pid, timeout=0.14)
-                if not after_text:
-                    with self._learn_lock:
-                        if self._learn_pending is st:
-                            self._learn_pending = None
-                    return
-
-                if st["delivered"] in after_text:
-                    # Not edited yet: if this was the 5s check, try once more at ~12s
-                    with self._learn_lock:
-                        if self._learn_pending is st:
-                            if st["phase"] == "first":
-                                st["phase"] = "second"
-                                _arm_locked(7.0)
-                            else:
-                                self._learn_pending = None
-                    return
-
-                # Text changed vs delivered: require 2s stability before extracting terms
-                if st["phase"] == "settle" and after_text == st["prev_text"]:
-                    with self._learn_lock:
-                        if self._learn_pending is st:
-                            self._learn_pending = None
-                    self.learner.observe_edit(st["take_id"], st["delivered"], after_text)
-                    return
-
-                with self._learn_lock:
-                    if self._learn_pending is st:
-                        if int(st["settle_tries"]) < 3:
-                            st["phase"] = "settle"
-                            st["prev_text"] = after_text
-                            st["settle_tries"] = int(st["settle_tries"]) + 1
-                            _arm_locked(2.0)
-                        else:
-                            self._learn_pending = None
-            except Exception as e:
-                logger.debug(f"[Learner] Post-paste probe skipped: {e}")
-
-        with self._learn_lock:
-            self._learn_pending = state
-            _arm_locked(5.0)
-
     def list_hotword_items(self) -> List[Dict[str, Any]]:
         """Return hotword list annotated with whether each entry was auto-learned from user edits."""
         auto_keys = self.learner.auto_learned_keys()
@@ -566,7 +441,7 @@ class DictationController:
         if self._shutting_down.is_set():
             return
         self._shutting_down.set()
-        self._cancel_learn_timer()
+        self.post_paste_observer.stop()
         logger.info("[Controller] Shutting down VoiceFlow...")
 
         if self._hotkey:
@@ -763,7 +638,7 @@ class DictationController:
         cfg = rt.cfg
 
         target = capture_window_identity_fast() if self._enable_hw_io else WindowSnapshot()
-        self._cancel_learn_timer(flush_for_target=target if self._enable_hw_io else None)
+        self.post_paste_observer.cancel(flush_for_target=target if self._enable_hw_io else None)
         # Local ASR always benefits from ephemeral foreground title/workspace terms (100% offline, never uploaded).
         # Sending context externally to an LLM polish API remains strictly gated by cfg.polish.context_enabled.
         initial_terms = extract_workspace_terms(target, max_terms=16, probe_process=False)
@@ -1107,7 +982,8 @@ class DictationController:
             if delivery.pasted:
                 hud_kind, hud_msg = "done", ""
                 hist_note = ""
-                self._schedule_correction_check(sess.take_id, sess.target, delivery.delivered_text or final_text)
+                if self._enable_hw_io:
+                    self.post_paste_observer.schedule(sess.take_id, sess.target, delivery.delivered_text or final_text)
             elif delivery.kept_in_clipboard:
                 if delivery.reason == "uipi_elevated":
                     hud_kind, hud_msg = "copied", "管理员窗口限制，已复制，请 Ctrl+V"

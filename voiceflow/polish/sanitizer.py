@@ -118,15 +118,60 @@ def smooth_seam_period(prev_text: str, seg: str) -> str:
 _INTERNAL_SENTENCE_END_RE = re.compile(r"[。！？!?]|\r?\n")
 
 
-def trim_trailing_period(text: str) -> str:
-    """Strip trailing '。' on single-sentence utterances; preserve it on multi-sentence/multi-line paragraphs."""
+def _is_ascii_alnum(ch: str) -> bool:
+    return ch.isascii() and ch.isalnum()
+
+
+def join_text_fragments(prev_text: str, seg: str) -> str:
+    """Concatenate two text fragments, inserting a space only between adjacent ASCII alphanumeric tokens."""
+    if not prev_text:
+        return seg
+    if not seg:
+        return prev_text
+    if _is_ascii_alnum(prev_text[-1]) and _is_ascii_alnum(seg[0]):
+        return f"{prev_text} {seg}"
+    return f"{prev_text}{seg}"
+
+
+def strip_context_echo(prev_text: str, seg: str) -> Tuple[str, str]:
+    """
+    Strip rare exact prefix echo caused by cross-segment context hinting.
+    Returns (adjusted_prev_text, deduplicated_seg).
+    - Respects ASCII word boundaries so English plurals/inflections are never split mid-word.
+    - Across strong sentence-enders (。！？!?), only strips long >=7-char clause echoes so
+      new-sentence subjects are preserved, and cleans up orphaned/duplicate '。'.
+    """
+    ended_sentence = bool(prev_text) and prev_text[-1] in "。！？!?"
+    prev_core = prev_text.rstrip("，,。！？!?；： ")
+    min_k = 7 if ended_sentence else 4
+    if len(prev_core) < min_k or len(seg) < min_k:
+        return prev_text, seg
+    max_k = min(len(prev_core), len(seg), 20)
+    for k in range(max_k, min_k - 1, -1):
+        if not prev_core.endswith(seg[:k]):
+            continue
+        if _is_ascii_alnum(seg[k - 1]) and k < len(seg) and _is_ascii_alnum(seg[k]):
+            continue
+        if _is_ascii_alnum(seg[0]) and len(prev_core) > k and _is_ascii_alnum(prev_core[-k - 1]):
+            continue
+        rest = seg[k:].lstrip("，,、 ")
+        if not rest or all(ch in "，,。！？!?；：、" for ch in rest):
+            return prev_text, ""
+        if ended_sentence and prev_text.endswith("。") and not prev_text.endswith("。。"):
+            return prev_text[:-1], rest
+        return prev_text, rest
+    return prev_text, seg
+
+
+def trim_trailing_period(text: str, *, single_sentence_only: bool = True) -> str:
+    """Strip a single trailing '。' (never '。。'); by default preserves it on multi-sentence/multi-line paragraphs."""
     if not text:
         return ""
     s = text.rstrip()
     if not s.endswith("。") or s.endswith("。。"):
         return s
     body = s[:-1]
-    if _INTERNAL_SENTENCE_END_RE.search(body):
+    if single_sentence_only and _INTERNAL_SENTENCE_END_RE.search(body):
         return s
     return body
 

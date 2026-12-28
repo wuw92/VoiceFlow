@@ -3,21 +3,24 @@
 
 from __future__ import annotations
 
-import ctypes
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-import os
 from pathlib import Path
 import queue
 import threading
 import time
-from typing import Callable, List, Optional, Protocol, Tuple
+from typing import Callable, List, Optional, Protocol, Tuple, Union
 
 import numpy as np
 
 from voiceflow import MODELS_DIR
 from voiceflow.logging_setup import logger
-from voiceflow.polish.sanitizer import smooth_seam_period
+from voiceflow.platform.win32 import is_fullscreen_3d_active
+from voiceflow.polish.sanitizer import (
+    join_text_fragments,
+    smooth_seam_period,
+    strip_context_echo,
+)
 
 
 _FUN_ASR_LANG = {
@@ -207,41 +210,6 @@ def create_asr_engine(
     return FunAsrNanoEngine(models_dir / "Fun-ASR-Nano", use_gpu=use_gpu, hotwords=hotwords)
 
 
-def _is_ascii_alnum(ch: str) -> bool:
-    return ch.isascii() and ch.isalnum()
-
-
-def _strip_context_echo(prev_text: str, seg: str) -> Tuple[str, str]:
-    """
-    Strip rare exact prefix echo caused by cross-segment context hinting.
-    Returns (adjusted_prev_text, deduplicated_seg).
-    - Respects ASCII word boundaries so English plurals/inflections are never split mid-word.
-    - Across strong sentence-enders (。！？!?), only strips long >=7-char clause echoes so
-      new-sentence subjects are preserved, and cleans up orphaned/duplicate '。'.
-    """
-    ended_sentence = bool(prev_text) and prev_text[-1] in "。！？!?"
-    prev_core = prev_text.rstrip("，,。！？!?；： ")
-    min_k = 7 if ended_sentence else 4
-    if len(prev_core) < min_k or len(seg) < min_k:
-        return prev_text, seg
-    max_k = min(len(prev_core), len(seg), 20)
-    for k in range(max_k, min_k - 1, -1):
-        if not prev_core.endswith(seg[:k]):
-            continue
-        # Never slice inside an ASCII word on either side of the match
-        if _is_ascii_alnum(seg[k - 1]) and k < len(seg) and _is_ascii_alnum(seg[k]):
-            continue
-        if _is_ascii_alnum(seg[0]) and len(prev_core) > k and _is_ascii_alnum(prev_core[-k - 1]):
-            continue
-        rest = seg[k:].lstrip("，,、 ")
-        if not rest or all(ch in "，,。！？!?；：、" for ch in rest):
-            return prev_text, ""
-        if ended_sentence and prev_text.endswith("。") and not prev_text.endswith("。。"):
-            return prev_text[:-1], rest
-        return prev_text, rest
-    return prev_text, seg
-
-
 def merge_transcript_segment(prev_text: str, seg_text: str, overlap: float = 0.0) -> Tuple[str, str]:
     """
     Pure functional merge of a new ASR chunk into accumulated text.
@@ -258,16 +226,11 @@ def merge_transcript_segment(prev_text: str, seg_text: str, overlap: float = 0.0
         return seg, seg
 
     if overlap <= 0.0:
-        base, dedup_seg = _strip_context_echo(prev_text, seg)
+        base, dedup_seg = strip_context_echo(prev_text, seg)
         if not dedup_seg:
             return base, ""
         base = smooth_seam_period(base, dedup_seg)
-        need_space = (
-            base[-1].isascii() and base[-1].isalnum()
-            and dedup_seg[0].isascii() and dedup_seg[0].isalnum()
-        )
-        merged = f"{base} {dedup_seg}" if need_space else f"{base}{dedup_seg}"
-        return merged, dedup_seg
+        return join_text_fragments(base, dedup_seg), dedup_seg
 
     # Overlap deduplication on boundary window
     win = min(len(prev_text), len(seg), 24)
@@ -280,8 +243,7 @@ def merge_transcript_segment(prev_text: str, seg_text: str, overlap: float = 0.0
         return merged, delta.strip()
 
     base = smooth_seam_period(prev_text, seg)
-    merged = base + seg
-    return merged, seg
+    return join_text_fragments(base, seg), seg
 
 
 @dataclass(frozen=True)
@@ -301,11 +263,10 @@ class _TranscribeJob:
     samples: np.ndarray
     overlap: float
     is_final: bool
-    context: str
+    context: Union[str, Callable[[], str]]
     language: str
     cancel_event: threading.Event
     on_result: Callable[[AsrChunkResult], None]
-    context_getter: Optional[Callable[[], str]] = None
 
 
 @dataclass(frozen=True)
@@ -324,19 +285,6 @@ class _UpdateHotwordsJob:
 @dataclass(frozen=True)
 class _WakeJob:
     pass
-
-
-def is_fullscreen_3d_active() -> bool:
-    """Lightweight (<1ms) Win32 check for exclusive fullscreen Direct3D/Vulkan games; safe False fallback."""
-    if os.name != "nt":
-        return False
-    try:
-        state = ctypes.c_int(0)
-        hr = ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state))
-        # QUNS_RUNNING_D3D_FULL_SCREEN = 3
-        return hr == 0 and state.value == 3
-    except Exception:
-        return False
 
 
 class AsrWorker:
@@ -437,11 +385,10 @@ class AsrWorker:
         samples: np.ndarray,
         overlap: float,
         is_final: bool,
-        context: str,
+        context: Union[str, Callable[[], str]] = "",
         language: str,
         cancel_event: threading.Event,
         on_result: Callable[[AsrChunkResult], None],
-        context_getter: Optional[Callable[[], str]] = None,
     ) -> None:
         self._q.put(_TranscribeJob(
             session_id=session_id,
@@ -452,7 +399,6 @@ class AsrWorker:
             language=language,
             cancel_event=cancel_event,
             on_result=on_result,
-            context_getter=context_getter,
         ))
 
     def wait_ready(self, timeout: float = 30.0) -> bool:
@@ -616,7 +562,7 @@ class AsrWorker:
 
         t0 = time.perf_counter()
         try:
-            ctx = job.context_getter() if job.context_getter is not None else job.context
+            ctx = job.context() if callable(job.context) else job.context
             text = self._engine.transcribe(
                 job.samples,
                 context=ctx,

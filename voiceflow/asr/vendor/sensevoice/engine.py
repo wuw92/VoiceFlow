@@ -121,7 +121,7 @@ class SenseVoiceInference:
         
         # 4. 整合结果
         t0 = time.perf_counter()
-        integrated_list = ResultIntegrator.integrate(greedy_results, detected_hotwords)
+        integrated_list = self.integrator.integrate(greedy_results, detected_hotwords)
         t_integrate = time.perf_counter() - t0
         
         recognition_results = []

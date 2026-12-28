@@ -71,6 +71,7 @@ def test_end_to_end_controller_and_settings_web_csrf(tmp_path):
         url = web.start()
         html = urllib.request.urlopen(url, timeout=3).read().decode("utf-8")
         assert "VoiceFlow" in html and web.token in html
+        assert "__VF_HK_TABLES__" not in html and '"ControlRight"' in html
 
         with pytest.raises(urllib.error.HTTPError) as exc:
             urllib.request.urlopen(url + "api/state", timeout=3)

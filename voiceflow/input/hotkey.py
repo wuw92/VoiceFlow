@@ -372,99 +372,58 @@ class HotkeyManager:
                 self._kb_listener.suppress_event()
             return True
 
-        # 2b) Modifier-only chord (e.g. ctrl+win, ctrl+alt)
-        if spec.kind == "chord":
-            allowed_vks = {v for grp in spec.modifier_groups for v in grp}
-            if vk not in allowed_vks:
-                return True
-            should_suppress = False
-            send_mask = False
-            action: Optional[str] = None
-            with self._lock:
-                all_down = all(any(v in self._pressed_vks for v in grp) for grp in spec.modifier_groups)
-                extra_mods = (self._pressed_vks & ALL_MODIFIER_VKS) - allowed_vks
-                if is_down:
-                    if vk in self._suppress_up_vks:
-                        should_suppress = self._cfg.suppress
-                    elif all_down and not extra_mods:
-                        if not self._trigger_active:
-                            self._trigger_active = True
-                            action = self._sm.on_press()
-                            # If Alt is held unsuppressed without Ctrl, mask menu activation on Alt release
-                            alt_held = bool(self._pressed_vks & {0xA4, 0xA5})
-                            ctrl_held = bool(self._pressed_vks & {0xA2, 0xA3})
-                            if alt_held and not ctrl_held:
-                                self._need_alt_mask = True
-                        if self._cfg.suppress:
-                            self._suppress_up_vks.add(vk)
-                            should_suppress = True
-                elif is_up:
-                    if self._trigger_active and not all_down:
-                        self._trigger_active = False
-                        action = self._sm.on_release()
-                    if vk in (0xA4, 0xA5) and self._need_alt_mask:
-                        self._need_alt_mask = False
-                        send_mask = True
-                    if vk in self._suppress_up_vks:
-                        self._suppress_up_vks.discard(vk)
-                        should_suppress = self._cfg.suppress
-            self._dispatch_action(action)
-            if send_mask:
-                self._dispatch(send_alt_menu_mask)
-            if should_suppress and self._kb_listener:
-                self._kb_listener.suppress_event()
-            return True
-
-        # 2c) Modifier + primary key combo (e.g. alt+space, ctrl+shift+space)
-        if spec.kind == "combo":
-            allowed_mod_vks = {v for grp in spec.modifier_groups for v in grp}
-            should_suppress = False
-            send_mask = False
-            action = None
-            with self._lock:
-                if vk in spec.primary_vks:
-                    if is_down:
-                        if vk in self._suppress_up_vks:
-                            # Keep suppressing OS auto-repeats of an already-suppressed press
-                            should_suppress = self._cfg.suppress
-                        else:
-                            mods_ok = all(any(v in self._pressed_vks for v in grp) for grp in spec.modifier_groups)
-                            extra_mods = (self._pressed_vks & ALL_MODIFIER_VKS) - allowed_mod_vks
-                            if mods_ok and not extra_mods:
-                                if not self._trigger_active:
-                                    self._trigger_active = True
-                                    action = self._sm.on_press()
-                                    alt_held = bool(self._pressed_vks & {0xA4, 0xA5})
-                                    ctrl_held = bool(self._pressed_vks & {0xA2, 0xA3})
-                                    if alt_held and not ctrl_held:
-                                        self._need_alt_mask = True
-                                if self._cfg.suppress:
-                                    self._suppress_up_vks.add(vk)
-                                    should_suppress = True
-                    elif is_up:
-                        if self._trigger_active:
-                            self._trigger_active = False
-                            action = self._sm.on_release()
-                        if vk in self._suppress_up_vks:
-                            self._suppress_up_vks.discard(vk)
-                            should_suppress = self._cfg.suppress
-                elif is_up and vk in allowed_mod_vks:
-                    if self._trigger_active:
-                        mods_ok = all(any(v in self._pressed_vks for v in grp) for grp in spec.modifier_groups)
-                        if not mods_ok:
-                            self._trigger_active = False
-                            action = self._sm.on_release()
-                    if vk in (0xA4, 0xA5) and self._need_alt_mask:
-                        self._need_alt_mask = False
-                        send_mask = True
-            self._dispatch_action(action)
-            if send_mask:
-                self._dispatch(send_alt_menu_mask)
-            if should_suppress and self._kb_listener:
-                self._kb_listener.suppress_event()
+        # 2b) Unified multi-key handler for modifier-only chords (ctrl+win) and modifier+primary combos (alt+space)
+        if spec.kind in ("chord", "combo"):
+            self._handle_multi_key_event(spec, vk, is_down, is_up)
             return True
 
         return True
+
+    def _handle_multi_key_event(self, spec: HotkeySpec, vk: int, is_down: bool, is_up: bool) -> None:
+        allowed_mod_vks = {v for grp in spec.modifier_groups for v in grp}
+        is_chord = spec.kind == "chord"
+        is_activation_key = (vk in allowed_mod_vks) if is_chord else (vk in spec.primary_vks)
+        if not is_activation_key and not (is_up and vk in allowed_mod_vks):
+            return
+
+        should_suppress = False
+        send_mask = False
+        action: Optional[str] = None
+        with self._lock:
+            mods_ok = all(any(v in self._pressed_vks for v in grp) for grp in spec.modifier_groups)
+            extra_mods = (self._pressed_vks & ALL_MODIFIER_VKS) - allowed_mod_vks
+            if is_down and is_activation_key:
+                if vk in self._suppress_up_vks:
+                    # Keep suppressing OS auto-repeats of an already-suppressed press
+                    should_suppress = self._cfg.suppress
+                elif mods_ok and not extra_mods:
+                    if not self._trigger_active:
+                        self._trigger_active = True
+                        action = self._sm.on_press()
+                        # If Alt is held unsuppressed without Ctrl, mask menu activation on Alt release
+                        alt_held = bool(self._pressed_vks & {0xA4, 0xA5})
+                        ctrl_held = bool(self._pressed_vks & {0xA2, 0xA3})
+                        if alt_held and not ctrl_held:
+                            self._need_alt_mask = True
+                    if self._cfg.suppress:
+                        self._suppress_up_vks.add(vk)
+                        should_suppress = True
+            elif is_up:
+                if self._trigger_active and ((not is_chord and is_activation_key) or not mods_ok):
+                    self._trigger_active = False
+                    action = self._sm.on_release()
+                if vk in (0xA4, 0xA5) and self._need_alt_mask:
+                    self._need_alt_mask = False
+                    send_mask = True
+                if is_activation_key and vk in self._suppress_up_vks:
+                    self._suppress_up_vks.discard(vk)
+                    should_suppress = self._cfg.suppress
+
+        self._dispatch_action(action)
+        if send_mask:
+            self._dispatch(send_alt_menu_mask)
+        if should_suppress and self._kb_listener:
+            self._kb_listener.suppress_event()
 
     def _mouse_event_filter(self, msg, data):
         if self._is_suspended():

@@ -12,7 +12,7 @@ Supports four hotkey shapes:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, FrozenSet, List, Tuple
+from typing import Any, Dict, FrozenSet, List, Tuple
 
 _MOUSE_KEYS: Dict[str, str] = {
     "x1": "鼠标后退键",
@@ -244,17 +244,59 @@ def parse_hotkey(raw: str) -> HotkeySpec:
     )
 
 
+_DOM_MOD_CODES: Tuple[Tuple[str, str], ...] = (
+    ("ControlLeft", "left_ctrl"),
+    ("ControlRight", "right_ctrl"),
+    ("AltLeft", "alt_l"),
+    ("AltRight", "alt_gr"),
+    ("ShiftLeft", "left_shift"),
+    ("ShiftRight", "right_shift"),
+    ("MetaLeft", "left_win"),
+    ("MetaRight", "right_win"),
+)
+
+_DOM_KEY_CODES: Dict[str, str] = {
+    "CapsLock": "caps_lock", "ScrollLock": "scroll_lock", "Pause": "pause",
+    "Insert": "insert", "Delete": "delete", "Home": "home", "End": "end",
+    "PageUp": "page_up", "PageDown": "page_down", "NumLock": "num_lock", "PrintScreen": "print_screen",
+    "Space": "space", "Tab": "tab", "Enter": "enter", "Backspace": "backspace",
+    "ArrowUp": "up", "ArrowDown": "down", "ArrowLeft": "left", "ArrowRight": "right",
+    "Backquote": "backquote", "Minus": "minus", "Equal": "equal",
+    "BracketLeft": "bracket_left", "BracketRight": "bracket_right", "Backslash": "backslash",
+    "Semicolon": "semicolon", "Quote": "quote", "Comma": "comma", "Period": "period", "Slash": "slash",
+}
+
+
+def export_browser_hotkey_tables() -> Dict[str, Any]:
+    """Single source of truth for browser Settings UI KeyboardEvent.code mapping tables."""
+    mod_code_map = {
+        dom_code: {
+            "token": tok,
+            "group": _MODIFIER_DEFS[tok][1],
+            "label": _MODIFIER_DEFS[tok][2],
+        }
+        for dom_code, tok in _DOM_MOD_CODES
+    }
+    mod_group_label = {
+        grp: _MODIFIER_DEFS[grp][2]
+        for grp in _MOD_GROUP_ORDER
+    }
+    code_key_map = {
+        dom_code: tok
+        for dom_code, tok in _DOM_KEY_CODES.items()
+        if tok in _PRIMARY_KEYS
+    }
+    return {
+        "mod_code_map": mod_code_map,
+        "mod_group_order": dict(_MOD_GROUP_ORDER),
+        "mod_group_label": mod_group_label,
+        "code_key_map": code_key_map,
+    }
+
+
 def normalize_hotkey(raw: str, *, fallback: str = "alt_gr") -> str:
     """Return canonical hotkey string, or fallback if invalid."""
     try:
         return parse_hotkey(raw).canonical
     except ValueError:
         return fallback
-
-
-def format_hotkey_label(raw: str) -> str:
-    """Return human-friendly label for a hotkey string."""
-    try:
-        return parse_hotkey(raw).label
-    except ValueError:
-        return str(raw or "")

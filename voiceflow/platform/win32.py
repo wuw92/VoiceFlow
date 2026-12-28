@@ -689,3 +689,16 @@ class NamedEventListener:
             self._thread.join(timeout=1.5)
             self._thread = None
         self._close_handles()
+
+
+def is_fullscreen_3d_active() -> bool:
+    """Lightweight (<1ms) Win32 check for exclusive fullscreen Direct3D/Vulkan games; safe False fallback."""
+    if os.name != "nt":
+        return False
+    try:
+        state = ctypes.c_int(0)
+        hr = ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state))
+        # QUNS_RUNNING_D3D_FULL_SCREEN = 3
+        return hr == 0 and state.value == 3
+    except Exception:
+        return False

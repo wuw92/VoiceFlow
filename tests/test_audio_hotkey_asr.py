@@ -553,13 +553,71 @@ def test_asr_worker_fullscreen_early_unload_and_context_continuity():
             if res.is_final:
                 done.set()
 
-        w.submit(session_id="s-ctx", samples=pcm, overlap=0.0, is_final=False, context="", context_getter=_get_ctx, language="auto", cancel_event=threading.Event(), on_result=_on_res)
-        w.submit(session_id="s-ctx", samples=pcm, overlap=0.0, is_final=True, context="", context_getter=_get_ctx, language="auto", cancel_event=threading.Event(), on_result=_on_res)
+        w.submit(session_id="s-ctx", samples=pcm, overlap=0.0, is_final=False, context=_get_ctx, language="auto", cancel_event=threading.Event(), on_result=_on_res)
+        w.submit(session_id="s-ctx", samples=pcm, overlap=0.0, is_final=True, context=_get_ctx, language="auto", cancel_event=threading.Event(), on_result=_on_res)
         assert done.wait(timeout=3.0)
         assert seen_contexts == ["VoiceFlow", "VoiceFlow, 其实"]
         assert accum[0] == "其实，都没有针对我们当前的产品"
     finally:
         w.stop()
+
+
+def test_result_integrator_class_and_instance_calls_and_platform_boundary():
+    """Section 2.2 regression: ResultIntegrator works on both class and instance calls without NameError; 2.1 boundary check."""
+    import voiceflow.asr.engine as eng_mod
+    from voiceflow.asr.vendor.ctc_hotword import ResultIntegrator
+    from voiceflow.input import hotkey_spec
+    from voiceflow.platform.win32 import is_fullscreen_3d_active
+
+    # 2.1 boundary: OS probe lives in platform.win32 and dead format_hotkey_label is gone
+    assert eng_mod.is_fullscreen_3d_active is is_fullscreen_3d_active
+    assert not hasattr(hotkey_spec, "format_hotkey_label")
+    tables = hotkey_spec.export_browser_hotkey_tables()
+    assert tables["mod_code_map"]["ControlRight"]["token"] == "right_ctrl"
+    assert tables["code_key_map"]["Space"] == "space"
+
+    # 2.2: Class-level call (SenseVoice default time_key='start') with hotword replacement & overlap filtering
+    sv_greedy = [
+        {"text": "我", "start": 0.00},
+        {"text": "用", "start": 0.12},
+        {"text": "快", "start": 0.30},
+        {"text": "思", "start": 0.42},
+        {"text": "吧", "start": 0.72},
+    ]
+    sv_hotwords = [
+        {
+            "text": "FastAPI",
+            "start": 0.28,
+            "end": 0.50,
+            "tokens": [{"token": "fast", "time": 0.28}, {"token": "api", "time": 0.40}],
+        },
+        # Overlapping hotword must be discarded
+        {"text": "Other", "start": 0.35, "end": 0.60, "tokens": [{"token": "other", "time": 0.35}]},
+    ]
+    sv_out = ResultIntegrator.integrate(sv_greedy, sv_hotwords)
+    assert "".join(x["text"] for x in sv_out) == "我用FastAPI吧"
+    assert all("start" in x for x in sv_out)
+    assert [x["is_hotword"] for x in sv_out] == [False, False, True, True, False]
+
+    # 2.2: Instance call with custom time_key='timestamp' (Fun-ASR path)
+    fa_integrator = ResultIntegrator(time_key="timestamp")
+    fa_greedy = [
+        {"text": "测", "timestamp": 0.00},
+        {"text": "试", "timestamp": 0.18},
+        {"text": "完", "timestamp": 0.60},
+    ]
+    fa_hotwords = [
+        {
+            "text": "VoiceFlow",
+            "timestamp": 0.16,
+            "end": 0.40,
+            "tokens": [{"token": "voice", "time": 0.16}, {"token": "flow", "time": 0.28}],
+        }
+    ]
+    fa_out = fa_integrator.integrate(fa_greedy, fa_hotwords)
+    assert "".join(x["text"] for x in fa_out) == "测VoiceFlow完"
+    assert all("timestamp" in x for x in fa_out)
+    assert [x["is_hotword"] for x in fa_out] == [False, True, True, False]
 
 
 def test_audio_capture_idle_auto_release_timer():

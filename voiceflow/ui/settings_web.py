@@ -12,7 +12,7 @@ from typing import Any, Dict, Optional
 import webbrowser
 
 from voiceflow.audio.capture import AudioCapture
-from voiceflow.input.hotkey_spec import parse_hotkey
+from voiceflow.input.hotkey_spec import export_browser_hotkey_tables, parse_hotkey
 from voiceflow.logging_setup import logger
 from voiceflow.platform.win32 import set_clipboard_text
 from voiceflow.polish.providers import OpenAICompatProvider
@@ -243,28 +243,11 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 <div id="toast"></div>
 <script>
 const TOKEN = "__VF_TOKEN__";
-const MOD_CODE_MAP = {
-  ControlLeft: { token: "left_ctrl", group: "ctrl", label: "左 Ctrl" },
-  ControlRight: { token: "right_ctrl", group: "ctrl", label: "右 Ctrl" },
-  AltLeft: { token: "alt_l", group: "alt", label: "左 Alt" },
-  AltRight: { token: "alt_gr", group: "alt", label: "右 Alt" },
-  ShiftLeft: { token: "left_shift", group: "shift", label: "左 Shift" },
-  ShiftRight: { token: "right_shift", group: "shift", label: "右 Shift" },
-  MetaLeft: { token: "left_win", group: "win", label: "左 Win" },
-  MetaRight: { token: "right_win", group: "win", label: "右 Win" },
-};
-const MOD_GROUP_ORDER = { ctrl: 0, alt: 1, shift: 2, win: 3 };
-const MOD_GROUP_LABEL = { ctrl: "Ctrl", alt: "Alt", shift: "Shift", win: "Win" };
-const CODE_KEY_MAP = {
-  CapsLock: "caps_lock", ScrollLock: "scroll_lock", Pause: "pause",
-  Insert: "insert", Delete: "delete", Home: "home", End: "end",
-  PageUp: "page_up", PageDown: "page_down", NumLock: "num_lock", PrintScreen: "print_screen",
-  Space: "space", Tab: "tab", Enter: "enter", Backspace: "backspace",
-  ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right",
-  Backquote: "backquote", Minus: "minus", Equal: "equal",
-  BracketLeft: "bracket_left", BracketRight: "bracket_right", Backslash: "backslash",
-  Semicolon: "semicolon", Quote: "quote", Comma: "comma", Period: "period", Slash: "slash",
-};
+const HK_TABLES = __VF_HK_TABLES__;
+const MOD_CODE_MAP = HK_TABLES.mod_code_map;
+const MOD_GROUP_ORDER = HK_TABLES.mod_group_order;
+const MOD_GROUP_LABEL = HK_TABLES.mod_group_label;
+const CODE_KEY_MAP = HK_TABLES.code_key_map;
 let STATE = null;
 let HOTWORDS = [];
 let MODEL_POLL = null;
@@ -810,7 +793,13 @@ class SettingsWebServer:
 
                 def do_GET(self):
                     if self.path == "/":
-                        html = _HTML_PAGE.replace("__VF_TOKEN__", parent.token).encode("utf-8")
+                        hk_json = json.dumps(export_browser_hotkey_tables(), ensure_ascii=False)
+                        html = (
+                            _HTML_PAGE
+                            .replace("__VF_TOKEN__", parent.token)
+                            .replace("__VF_HK_TABLES__", hk_json)
+                            .encode("utf-8")
+                        )
                         self.send_response(200)
                         self.send_header("Content-Type", "text/html; charset=utf-8")
                         self.send_header("Cache-Control", "no-store")

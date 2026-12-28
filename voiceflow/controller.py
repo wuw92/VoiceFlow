@@ -106,9 +106,7 @@ class DictationSession:
             raw = (self.asr_raw or "").strip()
         if not raw:
             return base
-        tail = raw[-18:].strip()
-        if tail.endswith("。") and not tail.endswith("。。"):
-            tail = tail[:-1].strip()
+        tail = trim_trailing_period(raw[-18:].strip(), single_sentence_only=False).strip()
         if not tail:
             return base
         return f"{base}, {tail}" if base else tail
@@ -766,8 +764,7 @@ class DictationController:
                         samples=seg.samples,
                         overlap=seg.overlap_sec,
                         is_final=False,
-                        context="",
-                        context_getter=sess.current_asr_context,
+                        context=sess.current_asr_context,
                         language=a.language,
                         cancel_event=sess.cancel_event,
                         on_result=lambda r, s=sess: self._on_asr_chunk(s, r),
@@ -782,8 +779,7 @@ class DictationController:
                 samples=tail.samples,
                 overlap=tail.overlap_sec,
                 is_final=True,
-                context="",
-                context_getter=sess.current_asr_context,
+                context=sess.current_asr_context,
                 language=a.language,
                 cancel_event=sess.cancel_event,
                 on_result=lambda r, s=sess: self._on_asr_chunk(s, r),

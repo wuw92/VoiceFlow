@@ -188,14 +188,14 @@ def derive_engine_policy(engine: str, hw: Optional[Dict[str, Any]] = None) -> Tu
     has_gpu = bool(info.get("has_discrete_gpu"))
     if (engine or "").lower() == "sensevoice" or not has_gpu:
         return False, 0
-    return True, 10
+    return True, 30
 
 
 def load_config(path: Path = SETTINGS_PATH) -> AppConfig:
     """
     Load user settings from %LOCALAPPDATA%\\VoiceFlow\\settings.json.
     First-boot defaults are local-first and hardware-aware:
-    - Discrete-GPU PC: Qwen3-ASR-1.7B + Vulkan GPU + 10-minute idle VRAM release.
+    - Discrete-GPU PC: Qwen3-ASR-1.7B + Vulkan GPU + 30-minute idle VRAM release.
     - CPU-only PC    : Fun-ASR-Nano + CPU.
     """
     if not path.is_file():

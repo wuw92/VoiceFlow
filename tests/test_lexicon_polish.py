@@ -31,6 +31,14 @@ def test_lexicon_alias_guardrails_and_speculative_polisher(tmp_path):
     assert sanitize_asr_text("/sil 你好 <|zh|> 世界") == "你好 世界"
     assert sanitize_asr_text("sil") == ""
     assert clean_disfluencies("呃，你看看，慢慢来，谢谢。") == "你看看，慢慢来，谢谢。"
+    assert clean_disfluencies("哎，那个，帮我看一下，嗯。") == "帮我看一下"
+    assert clean_disfluencies("我觉得，哎。这个方案不能删，呃。") == "我觉得，这个方案不能删"
+    assert clean_disfluencies("真的吗？嗯。") == "真的吗？"
+    assert clean_disfluencies("这个方案行不行，嗯？") == "这个方案行不行？"
+    assert clean_disfluencies("太离谱了，哎！") == "太离谱了！"
+    assert clean_disfluencies("好啊") == "好啊"
+    assert clean_disfluencies("嗯") == "嗯"
+    assert clean_disfluencies("哎呀，出错了") == "哎呀，出错了"
     from voiceflow.polish.sanitizer import trim_trailing_period
     assert trim_trailing_period("今天天气不错。") == "今天天气不错"
     assert trim_trailing_period("我觉得不需要新开关，默认处理即可。") == "我觉得不需要新开关，默认处理即可"
@@ -117,6 +125,7 @@ def test_perf_stateless_polisher_seam_stitch_and_live_hud():
     # 1) Cross-block boundary seam stitcher heals broken mid-word period & strips prev_tail echo
     assert stitch_polished_blocks(["然后去识别、沉淀到 context 当。", "中，我不希望手动写。"]) == "然后去识别、沉淀到 context 当中，我不希望手动写。"
     assert stitch_polished_blocks(["我们先看性能指标", "性能指标非常关键。"]) == "我们先看性能指标非常关键。"
+    assert stitch_polished_blocks(["其实。", "都没有问题。"]) == "其实，都没有问题。"
 
     # 2) Stateless multi-block polish passes prev_tail across blocks and streams HUD previews
     seen_prev_tails, hud_updates = [], []

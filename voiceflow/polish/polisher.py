@@ -15,6 +15,7 @@ from voiceflow.logging_setup import logger
 from voiceflow.polish.sanitizer import (
     clean_disfluencies,
     needs_llm_polish,
+    smooth_seam_period,
     validate_polished_output,
 )
 
@@ -62,6 +63,7 @@ def stitch_polished_blocks(parts: List[str]) -> str:
                 out = out[:-1]
             elif p[0] in ("，", ",", "、", "；", "："):
                 out = out[:-1]
+        out = smooth_seam_period(out, p)
 
         need_sp = out[-1].isascii() and out[-1].isalnum() and p[0].isascii() and p[0].isalnum()
         out = f"{out} {p}" if need_sp else f"{out}{p}"

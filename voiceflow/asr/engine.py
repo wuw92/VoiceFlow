@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import ctypes
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+import os
 from pathlib import Path
 import queue
 import threading
@@ -15,6 +17,7 @@ import numpy as np
 
 from voiceflow import MODELS_DIR
 from voiceflow.logging_setup import logger
+from voiceflow.polish.sanitizer import smooth_seam_period
 
 
 _FUN_ASR_LANG = {
@@ -204,12 +207,48 @@ def create_asr_engine(
     return FunAsrNanoEngine(models_dir / "Fun-ASR-Nano", use_gpu=use_gpu, hotwords=hotwords)
 
 
+def _is_ascii_alnum(ch: str) -> bool:
+    return ch.isascii() and ch.isalnum()
+
+
+def _strip_context_echo(prev_text: str, seg: str) -> Tuple[str, str]:
+    """
+    Strip rare exact prefix echo caused by cross-segment context hinting.
+    Returns (adjusted_prev_text, deduplicated_seg).
+    - Respects ASCII word boundaries so English plurals/inflections are never split mid-word.
+    - Across strong sentence-enders (。！？!?), only strips long >=7-char clause echoes so
+      new-sentence subjects are preserved, and cleans up orphaned/duplicate '。'.
+    """
+    ended_sentence = bool(prev_text) and prev_text[-1] in "。！？!?"
+    prev_core = prev_text.rstrip("，,。！？!?；： ")
+    min_k = 7 if ended_sentence else 4
+    if len(prev_core) < min_k or len(seg) < min_k:
+        return prev_text, seg
+    max_k = min(len(prev_core), len(seg), 20)
+    for k in range(max_k, min_k - 1, -1):
+        if not prev_core.endswith(seg[:k]):
+            continue
+        # Never slice inside an ASCII word on either side of the match
+        if _is_ascii_alnum(seg[k - 1]) and k < len(seg) and _is_ascii_alnum(seg[k]):
+            continue
+        if _is_ascii_alnum(seg[0]) and len(prev_core) > k and _is_ascii_alnum(prev_core[-k - 1]):
+            continue
+        rest = seg[k:].lstrip("，,、 ")
+        if not rest or all(ch in "，,。！？!?；：、" for ch in rest):
+            return prev_text, ""
+        if ended_sentence and prev_text.endswith("。") and not prev_text.endswith("。。"):
+            return prev_text[:-1], rest
+        return prev_text, rest
+    return prev_text, seg
+
+
 def merge_transcript_segment(prev_text: str, seg_text: str, overlap: float = 0.0) -> Tuple[str, str]:
     """
     Pure functional merge of a new ASR chunk into accumulated text.
     Returns (merged_full_text, incremental_delta).
 
-    - overlap <= 0 (VAD natural pause cut): concatenate without swallowing repeated boundary words.
+    - overlap <= 0 (VAD natural pause cut): preserve genuine boundaries, smooth spurious mid-sentence
+      periods at dangling seams, and guard against context prefix echo.
     - overlap > 0 (hard cut with audio overlap): deduplicate suffix/prefix overlap cleanly.
     """
     seg = (seg_text or "").strip()
@@ -219,12 +258,16 @@ def merge_transcript_segment(prev_text: str, seg_text: str, overlap: float = 0.0
         return seg, seg
 
     if overlap <= 0.0:
+        base, dedup_seg = _strip_context_echo(prev_text, seg)
+        if not dedup_seg:
+            return base, ""
+        base = smooth_seam_period(base, dedup_seg)
         need_space = (
-            prev_text[-1].isascii() and prev_text[-1].isalnum()
-            and seg[0].isascii() and seg[0].isalnum()
+            base[-1].isascii() and base[-1].isalnum()
+            and dedup_seg[0].isascii() and dedup_seg[0].isalnum()
         )
-        merged = f"{prev_text} {seg}" if need_space else f"{prev_text}{seg}"
-        return merged, seg
+        merged = f"{base} {dedup_seg}" if need_space else f"{base}{dedup_seg}"
+        return merged, dedup_seg
 
     # Overlap deduplication on boundary window
     win = min(len(prev_text), len(seg), 24)
@@ -236,7 +279,8 @@ def merge_transcript_segment(prev_text: str, seg_text: str, overlap: float = 0.0
         merged = prev_text[: len(prev_text) - (len(tail) - match.a - match.size)] + delta
         return merged, delta.strip()
 
-    merged = prev_text + seg
+    base = smooth_seam_period(prev_text, seg)
+    merged = base + seg
     return merged, seg
 
 
@@ -261,6 +305,7 @@ class _TranscribeJob:
     language: str
     cancel_event: threading.Event
     on_result: Callable[[AsrChunkResult], None]
+    context_getter: Optional[Callable[[], str]] = None
 
 
 @dataclass(frozen=True)
@@ -281,6 +326,19 @@ class _WakeJob:
     pass
 
 
+def is_fullscreen_3d_active() -> bool:
+    """Lightweight (<1ms) Win32 check for exclusive fullscreen Direct3D/Vulkan games; safe False fallback."""
+    if os.name != "nt":
+        return False
+    try:
+        state = ctypes.c_int(0)
+        hr = ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state))
+        # QUNS_RUNNING_D3D_FULL_SCREEN = 3
+        return hr == 0 and state.value == 3
+    except Exception:
+        return False
+
+
 class AsrWorker:
     """
     Single serial worker thread guarding native C++ ASR engines.
@@ -292,10 +350,12 @@ class AsrWorker:
         models_dir: Path = MODELS_DIR,
         engine_factory: Callable[..., AsrEngine] = create_asr_engine,
         on_status: Optional[Callable[[str, str], None]] = None,
+        fullscreen_3d_probe: Callable[[], bool] = is_fullscreen_3d_active,
     ):
         self._models_dir = models_dir
         self._factory = engine_factory
         self._on_status = on_status
+        self._fullscreen_3d_probe = fullscreen_3d_probe
         self._q: "queue.Queue[object]" = queue.Queue()
         self._stop = threading.Event()
         self._ready = threading.Event()
@@ -309,6 +369,7 @@ class AsrWorker:
         self._parked_for_idle: bool = False
         self._idle_unload_sec: float = 0.0
         self._last_active: float = time.monotonic()
+        self._last_fs_probe: float = 0.0
         self._last_error: str = ""
         self._thread = threading.Thread(target=self._loop, daemon=True, name="vf-asr-worker")
         self._thread.start()
@@ -380,6 +441,7 @@ class AsrWorker:
         language: str,
         cancel_event: threading.Event,
         on_result: Callable[[AsrChunkResult], None],
+        context_getter: Optional[Callable[[], str]] = None,
     ) -> None:
         self._q.put(_TranscribeJob(
             session_id=session_id,
@@ -390,6 +452,7 @@ class AsrWorker:
             language=language,
             cancel_event=cancel_event,
             on_result=on_result,
+            context_getter=context_getter,
         ))
 
     def wait_ready(self, timeout: float = 30.0) -> bool:
@@ -408,19 +471,33 @@ class AsrWorker:
             except Exception:
                 pass
 
+    def _should_idle_unload(self, now: float) -> str:
+        """Return unload reason string if engine should park now, else empty string."""
+        if self._idle_unload_sec <= 0.0 or self._engine is None:
+            return ""
+        idle_for = now - self._last_active
+        if idle_for >= self._idle_unload_sec:
+            return f"idle {idle_for:.0f}s"
+        # Release GPU VRAM earlier (after 5 min idle) if an exclusive fullscreen 3D game is running
+        early_sec = min(self._idle_unload_sec, 300.0)
+        if self._use_gpu and idle_for >= early_sec and (now - self._last_fs_probe) >= 15.0:
+            self._last_fs_probe = now
+            try:
+                if self._fullscreen_3d_probe():
+                    return f"fullscreen 3D active after {idle_for:.0f}s idle"
+            except Exception:
+                pass
+        return ""
+
     def _loop(self) -> None:
         while not self._stop.is_set():
             try:
                 job = self._q.get(timeout=0.5)
             except queue.Empty:
-                # Idle VRAM/RAM release: protects GPU gaming when user hasn't dictated recently
-                if (
-                    self._idle_unload_sec > 0.0
-                    and self._engine is not None
-                    and (time.monotonic() - self._last_active) >= self._idle_unload_sec
-                ):
+                reason = self._should_idle_unload(time.monotonic())
+                if reason:
                     logger.info(
-                        f"[AsrWorker] Idle for {self._idle_unload_sec:.0f}s; unloading {self._engine_name} to free VRAM/RAM"
+                        f"[AsrWorker] Unloading {self._engine_name} to free VRAM/RAM ({reason})"
                     )
                     try:
                         self._engine.close()
@@ -539,9 +616,10 @@ class AsrWorker:
 
         t0 = time.perf_counter()
         try:
+            ctx = job.context_getter() if job.context_getter is not None else job.context
             text = self._engine.transcribe(
                 job.samples,
-                context=job.context,
+                context=ctx,
                 language=job.language,
             )
             asr_ms = (time.perf_counter() - t0) * 1000.0

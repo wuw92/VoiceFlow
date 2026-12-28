@@ -11,11 +11,27 @@ _CTRL_TOKEN_RE = re.compile(r"(?:<\|[^|>]{1,32}\|>|/sil\b|\[(?:sil|noise|blank|u
 _MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
 
 # Leading spoken fillers only when followed by pause punctuation (safe, zero false positives)
-_LEAD_FILLER_RE = re.compile(r"^(?:嗯+|呃+|额+|啊+|那个|就是说?)[，,、\s]+")
-# Mid-sentence isolated filler sandwiched by pauses
-_MID_FILLER_RE = re.compile(r"([，,。！？；：])(?:嗯+|呃+|额+|啊+)[，,、]+")
+_LEAD_FILLER_RE = re.compile(r"^(?:嗯+|呃+|额+|啊+|哎+|唉+|诶+|欸+|那个|就是说?)[，,、。\s]+")
+# Mid-sentence isolated filler sandwiched by pauses (requires content after it so trailing fillers go to _TRAIL_FILLER_RE)
+_MID_FILLER_RE = re.compile(r"([，,。！？；：])(?:嗯+|呃+|额+|啊+|哎+|唉+|诶+|欸+)[，,、。]+(?=\S)")
+# Trailing pause-isolated filler fragment (captures trailing punctuation to preserve ？/！)
+_TRAIL_FILLER_RE = re.compile(r"([，,。！？；：\s]+)(?:嗯+|呃+|额+|哎+|唉+|诶+|欸+)([。！？!?]*)\s*$")
 # Repeated identical filler words ("就是就是", "然后然后")
 _DUP_CONNECTOR_RE = re.compile(r"(就是|然后|那个|其实)\1+")
+
+# Dangling clause openers / discourse connectors that should not terminate a sentence at a VAD pause seam
+_DANGLING_OPENERS = frozenset({
+    "其实", "但是", "不过", "而且", "并且", "然后", "所以", "因为", "如果", "虽然",
+    "另外", "还有", "就是", "比如", "比如说", "也就是说", "换句话说", "首先", "其次",
+    "最后", "同时", "或者", "还是", "甚至", "尤其", "尤其是", "关于", "对于", "针对",
+    "通过", "根据", "按照", "我觉得", "我认为", "我感觉", "我想", "我希望", "我建议",
+    "这个", "那个",
+})
+_CONTINUATION_STARTERS = (
+    "都", "也", "就", "才", "还", "再", "并", "却",
+    "的", "地", "得", "把", "被", "给", "让", "来", "去", "以及",
+)
+_CLAUSE_SPLIT_RE = re.compile(r"[，,。！？!?；：\r\n]")
 
 # Signs that an utterance benefits from LLM polishing
 _LLM_TRIGGER_FILLERS_RE = re.compile(r"(?:^|[，,。！？\s])(?:呃+|嗯+|额+|那个|就是说|怎么说呢|然后的话)(?:$|[，,。！？\s])")
@@ -46,16 +62,57 @@ def sanitize_asr_text(text: str) -> str:
 
 
 def clean_disfluencies(text: str) -> str:
-    """Deterministic <1ms cleanup that strictly preserves valid Chinese reduplications (看看/慢慢/谢谢)."""
+    """Deterministic <1ms cleanup that strictly preserves valid Chinese reduplications (看看/慢慢/谢谢) and negations."""
     if not text:
         return ""
     s = sanitize_asr_text(text)
-    s = _LEAD_FILLER_RE.sub("", s)
-    s = _MID_FILLER_RE.sub(r"\1", s)
+    if not s:
+        return ""
+    # Strip chained leading pause-isolated fillers while never wiping an utterance to empty
+    while True:
+        nxt = _LEAD_FILLER_RE.sub("", s, count=1)
+        if nxt == s or not nxt.strip():
+            break
+        s = nxt
+    while True:
+        nxt = _MID_FILLER_RE.sub(r"\1", s)
+        if nxt == s:
+            break
+        s = nxt
+    # Strip trailing pause-isolated filler fragment while preserving sentence-ending punctuation
+    m = _TRAIL_FILLER_RE.search(s)
+    if m and m.start() > 0:
+        lead_punct = m.group(1).strip()
+        trail_punct = m.group(2).strip()
+        if lead_punct and lead_punct[0] in "。！？!?":
+            keep_punct = lead_punct[0]
+        elif trail_punct and trail_punct[0] in "！？!?":
+            keep_punct = trail_punct[0]
+        else:
+            keep_punct = ""
+        s = s[: m.start()] + keep_punct
     s = _DUP_CONNECTOR_RE.sub(r"\1", s)
     s = re.sub(r"([，,。！？]){2,}", r"\1", s)
     s = re.sub(r"^[，,、；：]+", "", s)
     return s.strip()
+
+
+def smooth_seam_period(prev_text: str, seg: str) -> str:
+    """Replace a spurious mid-sentence '。' at a VAD pause seam with '，' while keeping real sentence boundaries."""
+    if not prev_text.endswith("。") or prev_text.endswith("。。") or not seg:
+        return prev_text
+    if seg[0] in "，,。！？!?；：、":
+        return prev_text
+    body = prev_text[:-1]
+    parts = _CLAUSE_SPLIT_RE.split(body)
+    last_clause = (parts[-1] if parts else body).strip()
+    if not last_clause:
+        return prev_text
+    if last_clause in _DANGLING_OPENERS:
+        return body + "，"
+    if len(last_clause) <= 8 and seg.startswith(_CONTINUATION_STARTERS):
+        return body + "，"
+    return prev_text
 
 
 _INTERNAL_SENTENCE_END_RE = re.compile(r"[。！？!?]|\r?\n")

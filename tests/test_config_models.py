@@ -61,7 +61,7 @@ def test_config_persistence_presets_and_vulkan_catalog(tmp_path):
     assert loaded == cfg
 
     # Discrete GPU hardware derives GPU + 10m idle VRAM unload for Qwen3-ASR; CPU keeps use_gpu=False
-    assert derive_engine_policy("qwen3_asr", hw={"has_discrete_gpu": True}) == (True, 10)
+    assert derive_engine_policy("qwen3_asr", hw={"has_discrete_gpu": True}) == (True, 30)
     assert derive_engine_policy("fun_asr_nano", hw={"has_discrete_gpu": False}) == (False, 0)
     assert derive_engine_policy("sensevoice", hw={"has_discrete_gpu": True}) == (False, 0)
     assert loaded.polish.enabled is False and loaded.polish.context_enabled is False

@@ -321,6 +321,25 @@ def test_asr_worker_exception_isolation_and_merge():
     full0, delta0 = merge_transcript_segment("hello", "world", overlap=0.0)
     assert full0 == "hello world" and delta0 == "world"
 
+    # Cross-segment seam smoothing: spurious mid-sentence period after dangling opener / before continuation
+    m1, d1 = merge_transcript_segment("其实。", "都没有针对我们当前的产品", overlap=0.0)
+    assert m1 == "其实，都没有针对我们当前的产品" and d1 == "都没有针对我们当前的产品"
+    m2, d2 = merge_transcript_segment("我觉得这个方案。", "还需要再改一下", overlap=0.0)
+    assert m2 == "我觉得这个方案，还需要再改一下" and d2 == "还需要再改一下"
+    # Genuine sentence boundaries must be preserved untouched
+    m3, _ = merge_transcript_segment("代码已经提交了。", "明天开始开发。", overlap=0.0)
+    assert m3 == "代码已经提交了。明天开始开发。"
+    # Context prefix echo stripped safely: respects ASCII word boundaries, preserves new-sentence subjects, avoids '。。'
+    m4, d4 = merge_transcript_segment("针对我们当前的产品", "我们当前的产品来优化", overlap=0.0)
+    assert m4 == "针对我们当前的产品来优化" and d4 == "来优化"
+    m5, _ = merge_transcript_segment("测试", "测试一下", overlap=0.0)
+    assert m5 == "测试测试一下"
+    assert merge_transcript_segment("open the window", "windows are open", overlap=0.0)[0] == "open the window windows are open"
+    assert merge_transcript_segment("我刚装好了Python。", "Python非常好用。", overlap=0.0)[0] == "我刚装好了Python。Python非常好用。"
+    assert merge_transcript_segment("这主要是因为内存泄漏。", "内存泄漏会导致程序崩溃。", overlap=0.0)[0] == "这主要是因为内存泄漏。内存泄漏会导致程序崩溃。"
+    assert merge_transcript_segment("针对我们当前的产品。", "我们当前的产品。", overlap=0.0) == ("针对我们当前的产品。", "")
+    assert merge_transcript_segment("针对我们当前的产品。", "我们当前的产品来优化", overlap=0.0) == ("针对我们当前的产品来优化", "来优化")
+
     calls = []
 
     class FlakyEngine:
@@ -480,6 +499,67 @@ def test_asr_worker_idle_vram_unload_and_auto_wake():
         assert len(loads) == 2 and got[0].raw_segment == "唤醒后正常识别"
     finally:
         worker.stop()
+
+
+def test_asr_worker_fullscreen_early_unload_and_context_continuity():
+    """Fullscreen 3D probe triggers early GPU unload; failing probe falls back safely; context_getter runs lazily."""
+    seen_contexts = []
+    fs_active = [False]
+
+    class CtxEngine:
+        name = "qwen3_asr"
+
+        def transcribe(self, samples, *, context="", language="auto"):
+            seen_contexts.append(context)
+            return "其实。" if len(seen_contexts) == 1 else "都没有针对我们当前的产品"
+
+        def update_hotwords(self, words): pass
+        def close(self): pass
+
+    # 1) Fullscreen 3D early unload vs normal desktop stay-warm
+    w = AsrWorker(engine_factory=lambda *a, **kw: CtxEngine(), fullscreen_3d_probe=lambda: fs_active[0])
+    try:
+        w.load_engine("qwen3_asr", use_gpu=True)
+        assert w.wait_ready(timeout=2.0)
+        w.set_idle_unload_seconds(1800.0)  # 30 min default
+        base = w._last_active
+        # After 10 min normal desktop work -> stays warm!
+        assert w._should_idle_unload(base + 600.0) == ""
+        # When exclusive fullscreen 3D game is active after >=5 min idle -> unloads early!
+        fs_active[0] = True
+        w._last_fs_probe = 0.0
+        assert "fullscreen 3D" in w._should_idle_unload(base + 305.0)
+        # After full 30 min idle -> unloads even without fullscreen game
+        fs_active[0] = False
+        assert "idle" in w._should_idle_unload(base + 1805.0)
+
+        # 2) Failing probe never crashes and falls back to normal idle timeout
+        w._fullscreen_3d_probe = lambda: (_ for _ in ()).throw(RuntimeError("probe unavailable"))
+        w._last_fs_probe = 0.0
+        assert w._should_idle_unload(base + 600.0) == ""
+        assert "idle" in w._should_idle_unload(base + 1805.0)
+
+        # 3) Cross-segment context_getter evaluates after Chunk 1 finishes on serial worker thread
+        accum = [""]
+        done = threading.Event()
+        pcm = np.ones(8000, dtype=np.float32) * 0.1
+
+        def _get_ctx():
+            tail = accum[0][-18:].rstrip("。")
+            return f"VoiceFlow, {tail}" if tail else "VoiceFlow"
+
+        def _on_res(res):
+            accum[0], _ = merge_transcript_segment(accum[0], res.raw_segment, res.overlap)
+            if res.is_final:
+                done.set()
+
+        w.submit(session_id="s-ctx", samples=pcm, overlap=0.0, is_final=False, context="", context_getter=_get_ctx, language="auto", cancel_event=threading.Event(), on_result=_on_res)
+        w.submit(session_id="s-ctx", samples=pcm, overlap=0.0, is_final=True, context="", context_getter=_get_ctx, language="auto", cancel_event=threading.Event(), on_result=_on_res)
+        assert done.wait(timeout=3.0)
+        assert seen_contexts == ["VoiceFlow", "VoiceFlow, 其实"]
+        assert accum[0] == "其实，都没有针对我们当前的产品"
+    finally:
+        w.stop()
 
 
 def test_audio_capture_idle_auto_release_timer():

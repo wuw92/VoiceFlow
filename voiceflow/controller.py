@@ -100,6 +100,19 @@ class DictationSession:
         with self.lock:
             return list(self.ephemeral_terms)
 
+    def current_asr_context(self) -> str:
+        with self.lock:
+            base = (self.asr_context or "").strip()
+            raw = (self.asr_raw or "").strip()
+        if not raw:
+            return base
+        tail = raw[-18:].strip()
+        if tail.endswith("。") and not tail.endswith("。。"):
+            tail = tail[:-1].strip()
+        if not tail:
+            return base
+        return f"{base}, {tail}" if base else tail
+
 
 class DictationController:
     """Single-process dictation controller with strict session isolation and exact active-engine tracking."""
@@ -748,14 +761,13 @@ class DictationController:
                 for seg in chunker.push(chunk):
                     if sess.cancel_event.is_set() or self._shutting_down.is_set():
                         return
-                    with sess.lock:
-                        cur_asr_ctx = sess.asr_context
                     self.asr.submit(
                         session_id=sess.take_id,
                         samples=seg.samples,
                         overlap=seg.overlap_sec,
                         is_final=False,
-                        context=cur_asr_ctx,
+                        context="",
+                        context_getter=sess.current_asr_context,
                         language=a.language,
                         cancel_event=sess.cancel_event,
                         on_result=lambda r, s=sess: self._on_asr_chunk(s, r),
@@ -765,14 +777,13 @@ class DictationController:
                 return
 
             tail = chunker.flush()
-            with sess.lock:
-                cur_asr_ctx = sess.asr_context
             self.asr.submit(
                 session_id=sess.take_id,
                 samples=tail.samples,
                 overlap=tail.overlap_sec,
                 is_final=True,
-                context=cur_asr_ctx,
+                context="",
+                context_getter=sess.current_asr_context,
                 language=a.language,
                 cancel_event=sess.cancel_event,
                 on_result=lambda r, s=sess: self._on_asr_chunk(s, r),
@@ -805,7 +816,7 @@ class DictationController:
             lex_delta, cands = self.lexicon.apply(raw_delta) if raw_delta else ("", [])
             with sess.lock:
                 if lex_delta:
-                    sess.lexicon_text, _ = merge_transcript_segment(sess.lexicon_text, lex_delta, 0.0)
+                    sess.lexicon_text, lex_delta = merge_transcript_segment(sess.lexicon_text, lex_delta, 0.0)
                 preview = sess.lexicon_text
 
             if not res.is_final:

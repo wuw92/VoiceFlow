@@ -12,6 +12,7 @@ from typing import Any, Dict, Optional
 import webbrowser
 
 from voiceflow.audio.capture import AudioCapture
+from voiceflow.input.hotkey_spec import parse_hotkey
 from voiceflow.logging_setup import logger
 from voiceflow.platform.win32 import set_clipboard_text
 from voiceflow.polish.providers import OpenAICompatProvider
@@ -69,6 +70,22 @@ _HTML_PAGE = r"""<!DOCTYPE html>
     background: var(--bg); color: var(--text); font-size: 13px; font-family: inherit;
   }
   select { min-width: 190px; }
+  .hk-box {
+    min-width: 160px; padding: 7px 14px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--text); font-size: 13px; font-weight: 600;
+    cursor: pointer; text-align: center; transition: .15s;
+  }
+  .hk-box:hover { border-color: var(--accent); }
+  .hk-box.recording { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  .hk-presets { display: flex; flex-wrap: wrap; gap: 6px; }
+  .hk-preset {
+    padding: 3px 10px; border-radius: 999px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--muted); font-size: 11px; font-weight: 600; cursor: pointer;
+  }
+  .hk-preset:hover { border-color: var(--accent); color: var(--text); }
+  .hk-preset.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+  .hk-warn { color: #b45309; }
+  @media (prefers-color-scheme: dark) { .hk-warn { color: #fbbf24; } }
   .meter-wrap { display: flex; align-items: center; gap: 10px; width: 100%; }
   .meter { flex: 1; height: 6px; border-radius: 99px; background: var(--border); overflow: hidden; }
   .meter > i { display: block; height: 100%; width: 0%; background: var(--ok); transition: width 90ms linear; }
@@ -117,19 +134,22 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 
     <div class="sec-title">听写</div>
     <div class="card">
-      <div class="row-item">
-        <div>
-          <div class="title">快捷键</div>
-          <div class="desc" id="keyHelper">按住右 Alt 说话，松开结束；也可轻按两次开始和结束。</div>
+      <div class="row-item col">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
+          <div>
+            <div class="title">快捷键</div>
+            <div class="desc" id="keyHelper">按住右 Alt 说话，松开结束；也可轻按两次开始和结束。</div>
+          </div>
+          <button type="button" class="hk-box" id="hkRecorder" aria-label="快捷键录制" onclick="toggleHotkeyCapture()">右 Alt</button>
         </div>
-        <select id="in_key" aria-label="快捷键" onchange="patchKey()">
-          <option value="alt_gr">右 Alt</option>
-          <option value="caps_lock">Caps Lock</option>
-          <option value="right_ctrl">右 Ctrl</option>
-          <option value="f9">F9</option>
-          <option value="x2">鼠标前进键</option>
-          <option value="x1">鼠标后退键</option>
-        </select>
+        <div class="hk-presets" id="hkPresets">
+          <button type="button" class="hk-preset" data-key="ctrl+win" onclick="applyHotkey('ctrl+win')">Ctrl + Win</button>
+          <button type="button" class="hk-preset" data-key="right_ctrl" onclick="applyHotkey('right_ctrl')">右 Ctrl</button>
+          <button type="button" class="hk-preset" data-key="f9" onclick="applyHotkey('f9')">F9</button>
+          <button type="button" class="hk-preset" data-key="x2" onclick="applyHotkey('x2')">鼠标前进键</button>
+          <button type="button" class="hk-preset" data-key="alt_gr" onclick="applyHotkey('alt_gr')">右 Alt</button>
+        </div>
+        <div class="desc hk-warn" id="keyWarn" style="display:none;margin-top:0">提示：单独使用 Alt 在管理员窗口（如网银）下无法被拦截，可能触发菜单栏导致输入法偏移；建议改用 Ctrl + Win 或 右 Ctrl。</div>
       </div>
       <div class="row-item col">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
@@ -223,14 +243,35 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 <div id="toast"></div>
 <script>
 const TOKEN = "__VF_TOKEN__";
-const KEY_LABELS = {
-  alt_gr: "右 Alt", caps_lock: "Caps Lock", right_ctrl: "右 Ctrl",
-  f9: "F9", x2: "鼠标前进键", x1: "鼠标后退键",
+const MOD_CODE_MAP = {
+  ControlLeft: { token: "left_ctrl", group: "ctrl", label: "左 Ctrl" },
+  ControlRight: { token: "right_ctrl", group: "ctrl", label: "右 Ctrl" },
+  AltLeft: { token: "alt_l", group: "alt", label: "左 Alt" },
+  AltRight: { token: "alt_gr", group: "alt", label: "右 Alt" },
+  ShiftLeft: { token: "left_shift", group: "shift", label: "左 Shift" },
+  ShiftRight: { token: "right_shift", group: "shift", label: "右 Shift" },
+  MetaLeft: { token: "left_win", group: "win", label: "左 Win" },
+  MetaRight: { token: "right_win", group: "win", label: "右 Win" },
+};
+const MOD_GROUP_ORDER = { ctrl: 0, alt: 1, shift: 2, win: 3 };
+const MOD_GROUP_LABEL = { ctrl: "Ctrl", alt: "Alt", shift: "Shift", win: "Win" };
+const CODE_KEY_MAP = {
+  CapsLock: "caps_lock", ScrollLock: "scroll_lock", Pause: "pause",
+  Insert: "insert", Delete: "delete", Home: "home", End: "end",
+  PageUp: "page_up", PageDown: "page_down", NumLock: "num_lock", PrintScreen: "print_screen",
+  Space: "space", Tab: "tab", Enter: "enter", Backspace: "backspace",
+  ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right",
+  Backquote: "backquote", Minus: "minus", Equal: "equal",
+  BracketLeft: "bracket_left", BracketRight: "bracket_right", Backslash: "backslash",
+  Semicolon: "semicolon", Quote: "quote", Comma: "comma", Period: "period", Slash: "slash",
 };
 let STATE = null;
 let HOTWORDS = [];
 let MODEL_POLL = null;
 let OFFLINE = false;
+let HK_CAPTURING = false;
+let HK_HELD_MODS = new Map();
+let HK_PEAK_MODS = new Map();
 
 async function api(path, method="GET", body=null) {
   const opts = { method, headers: { "X-Session-Token": TOKEN } };
@@ -264,9 +305,129 @@ function toggleDrawer(id) {
   el.style.display = el.style.display === "none" ? "" : "none";
 }
 
-function updateKeyHelper(key) {
-  const label = KEY_LABELS[key] || key;
-  document.getElementById("keyHelper").textContent = `按住 ${label} 说话，松开结束；也可轻按两次开始和结束。`;
+function updateKeyHelper(key, label, bareAlt) {
+  const shown = label || key;
+  document.getElementById("keyHelper").textContent = `按住 ${shown} 说话，松开结束；也可轻按两次开始和结束。`;
+  const rec = document.getElementById("hkRecorder");
+  if (rec && !HK_CAPTURING) rec.textContent = shown;
+  const warn = document.getElementById("keyWarn");
+  if (warn) warn.style.display = bareAlt ? "" : "none";
+  document.querySelectorAll("#hkPresets .hk-preset").forEach(btn => {
+    btn.classList.toggle("active", btn.dataset.key === key);
+  });
+}
+
+function mapCodeToToken(code) {
+  if (!code) return "";
+  if (CODE_KEY_MAP[code]) return CODE_KEY_MAP[code];
+  if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) return code.toLowerCase();
+  if (/^Key([A-Z])$/.test(code)) return code.slice(3).toLowerCase();
+  if (/^Digit([0-9])$/.test(code)) return code.slice(5);
+  return "";
+}
+
+function formatModGroups(groupsMap) {
+  const ordered = Array.from(groupsMap.entries()).sort((a, b) => MOD_GROUP_ORDER[a[0]] - MOD_GROUP_ORDER[b[0]]);
+  if (ordered.length === 1) return { token: ordered[0][1].token, label: ordered[0][1].label };
+  return {
+    token: ordered.map(x => x[0]).join("+"),
+    label: ordered.map(x => MOD_GROUP_LABEL[x[0]]).join(" + "),
+  };
+}
+
+function stopHotkeyCapture(restoreLabel = true) {
+  if (!HK_CAPTURING) return;
+  HK_CAPTURING = false;
+  HK_HELD_MODS.clear();
+  HK_PEAK_MODS.clear();
+  window.removeEventListener("keydown", onHotkeyKeyDown, true);
+  window.removeEventListener("keyup", onHotkeyKeyUp, true);
+  window.removeEventListener("mousedown", onHotkeyMouseDown, true);
+  window.removeEventListener("auxclick", onHotkeyAuxClick, true);
+  window.removeEventListener("blur", onHotkeyBlur);
+  const rec = document.getElementById("hkRecorder");
+  if (rec) {
+    rec.classList.remove("recording");
+    if (restoreLabel && STATE) rec.textContent = STATE.hotkey_label || STATE.config.input.key;
+  }
+  api("/api/hotkey/capture", "POST", { active: false }).catch(() => {});
+}
+
+function toggleHotkeyCapture() {
+  if (HK_CAPTURING) { stopHotkeyCapture(true); return; }
+  HK_CAPTURING = true;
+  HK_HELD_MODS.clear();
+  HK_PEAK_MODS.clear();
+  const rec = document.getElementById("hkRecorder");
+  rec.classList.add("recording");
+  rec.textContent = "请按下快捷键 (Esc 取消)";
+  api("/api/hotkey/capture", "POST", { active: true }).catch(() => {});
+  window.addEventListener("keydown", onHotkeyKeyDown, true);
+  window.addEventListener("keyup", onHotkeyKeyUp, true);
+  window.addEventListener("mousedown", onHotkeyMouseDown, true);
+  window.addEventListener("auxclick", onHotkeyAuxClick, true);
+  window.addEventListener("blur", onHotkeyBlur);
+}
+
+function onHotkeyBlur() { stopHotkeyCapture(true); }
+
+function onHotkeyKeyDown(e) {
+  if (!HK_CAPTURING) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (e.code === "Escape") { stopHotkeyCapture(true); return; }
+  const mod = MOD_CODE_MAP[e.code];
+  if (mod) {
+    HK_HELD_MODS.set(mod.group, mod);
+    HK_PEAK_MODS.set(mod.group, mod);
+    const preview = formatModGroups(HK_PEAK_MODS);
+    document.getElementById("hkRecorder").textContent = preview.label + " …";
+    return;
+  }
+  const tok = mapCodeToToken(e.code);
+  if (!tok) { toast("不支持该按键"); return; }
+  const ordered = Array.from(HK_HELD_MODS.keys()).sort((a, b) => MOD_GROUP_ORDER[a] - MOD_GROUP_ORDER[b]);
+  const spec = ordered.length > 0 ? ordered.join("+") + "+" + tok : tok;
+  stopHotkeyCapture(false);
+  applyHotkey(spec);
+}
+
+function onHotkeyKeyUp(e) {
+  if (!HK_CAPTURING) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const mod = MOD_CODE_MAP[e.code];
+  if (!mod) return;
+  HK_HELD_MODS.delete(mod.group);
+  if (HK_PEAK_MODS.size >= 2) {
+    const res = formatModGroups(HK_PEAK_MODS);
+    stopHotkeyCapture(false);
+    applyHotkey(res.token);
+  } else if (HK_PEAK_MODS.size === 1 && HK_HELD_MODS.size === 0) {
+    const res = formatModGroups(HK_PEAK_MODS);
+    stopHotkeyCapture(false);
+    applyHotkey(res.token);
+  }
+}
+
+function onHotkeyMouseDown(e) {
+  if (!HK_CAPTURING) return;
+  if (e.button === 3 || e.button === 4) {
+    e.preventDefault();
+    e.stopPropagation();
+    stopHotkeyCapture(false);
+    applyHotkey(e.button === 3 ? "x1" : "x2");
+    return;
+  }
+  const rec = document.getElementById("hkRecorder");
+  if (e.target !== rec) stopHotkeyCapture(true);
+}
+
+function onHotkeyAuxClick(e) {
+  if (HK_CAPTURING && (e.button === 3 || e.button === 4)) {
+    e.preventDefault();
+    e.stopPropagation();
+  }
 }
 
 function renderModels(models) {
@@ -363,8 +524,7 @@ function render(d) {
   const c = d.config;
   renderModels(d.models || []);
 
-  document.getElementById("in_key").value = c.input.key;
-  updateKeyHelper(c.input.key);
+  updateKeyHelper(c.input.key, d.hotkey_label, d.hotkey_bare_alt);
 
   const devSel = document.getElementById("in_device");
   const devs = d.audio_devices || [];
@@ -402,17 +562,22 @@ async function sendPatch(patch) {
   try {
     const d = await api("/api/settings", "POST", patch);
     STATE.config = d.config;
+    STATE.hotkey_label = d.hotkey_label;
+    STATE.hotkey_bare_alt = d.hotkey_bare_alt;
     STATE.api_key_configured = d.api_key_configured;
+    updateKeyHelper(d.config.input.key, d.hotkey_label, d.hotkey_bare_alt);
     renderPolishSummary(d.config, d.api_key_configured, d.polish_status?.degraded, d.polish_status?.error);
+    return true;
   } catch (e) {
     toast(e.message || "保存失败");
+    if (STATE) updateKeyHelper(STATE.config.input.key, STATE.hotkey_label, STATE.hotkey_bare_alt);
+    return false;
   }
 }
 
-function patchKey() {
-  const key = document.getElementById("in_key").value;
-  updateKeyHelper(key);
-  sendPatch({ input: { key } });
+async function applyHotkey(key) {
+  const ok = await sendPatch({ input: { key } });
+  if (ok) toast("快捷键已更新");
 }
 function patchDevice() {
   sendPatch({ input: { audio_device: document.getElementById("in_device").value } });
@@ -592,11 +757,19 @@ class SettingsWebServer:
         prov = self._ctl.active_provider
         return prov.status() if prov is not None else {"degraded": False, "error": ""}
 
+    def _hotkey_meta(self, raw_key: str) -> Dict[str, Any]:
+        try:
+            spec = parse_hotkey(raw_key)
+            return {"hotkey_label": spec.label, "hotkey_bare_alt": spec.is_bare_alt}
+        except ValueError:
+            return {"hotkey_label": str(raw_key or ""), "hotkey_bare_alt": False}
+
     def _build_state(self) -> Dict[str, Any]:
         cfg_dict, has_key = self._masked_config_dict()
         return {
             "ok": True,
             "config": cfg_dict,
+            **self._hotkey_meta(cfg_dict["input"]["key"]),
             "api_key_configured": has_key,
             "polish_status": self._polish_status(),
             "audio_devices": AudioCapture.list_input_devices(),
@@ -689,14 +862,22 @@ class SettingsWebServer:
                     try:
                         body = self._read_json()
                         if self.path == "/api/settings":
+                            inp = body.get("input") if isinstance(body, dict) else None
+                            if isinstance(inp, dict) and "key" in inp:
+                                spec = parse_hotkey(str(inp["key"]))
+                                body = {**body, "input": {**inp, "key": spec.canonical}}
                             parent._ctl.patch_config(body)
                             cfg_dict, has_key = parent._masked_config_dict()
                             self._send_json(200, {
                                 "ok": True,
                                 "config": cfg_dict,
+                                **parent._hotkey_meta(cfg_dict["input"]["key"]),
                                 "api_key_configured": has_key,
                                 "polish_status": parent._polish_status(),
                             })
+                        elif self.path == "/api/hotkey/capture":
+                            parent._ctl.set_hotkey_capture_mode(bool(body.get("active", False)))
+                            self._send_json(200, {"ok": True})
                         elif self.path == "/api/audio/test":
                             want = bool(body.get("active", True))
                             active = parent._ctl.set_mic_test(want)

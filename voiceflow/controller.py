@@ -47,7 +47,7 @@ from voiceflow.platform.win32 import (
 from voiceflow.platform.workspace_context import extract_workspace_terms, format_asr_context
 from voiceflow.polish.polisher import SessionPolisher
 from voiceflow.polish.providers import OpenAICompatProvider
-from voiceflow.polish.sanitizer import clean_disfluencies, sanitize_asr_text
+from voiceflow.polish.sanitizer import clean_disfluencies, sanitize_asr_text, trim_trailing_period
 from voiceflow.storage.eval_ring import EvalRingStore, EvalSampleMeta
 from voiceflow.storage.history import HistoryItem, RecentHistory
 from voiceflow.ui.hud import StatusHUD
@@ -546,6 +546,11 @@ class DictationController:
     def is_mic_active(self) -> bool:
         return bool(self._audio is not None and self._audio.is_running)
 
+    def set_hotkey_capture_mode(self, active: bool) -> None:
+        """Temporarily suspend global hotkey interception while Settings UI records a new shortcut."""
+        if self._hotkey is not None:
+            self._hotkey.set_suspended(bool(active))
+
     def set_mic_test(self, active: bool) -> bool:
         """Open or release the microphone for Settings level testing without disturbing active dictations."""
         if self._audio is None:
@@ -895,6 +900,7 @@ class DictationController:
                 hit_spec = outcome.hit_speculative
                 guardrail_reason = outcome.guardrail_reason
 
+            final_text = trim_trailing_period(final_text)
             if not final_text:
                 hud_kind, hud_msg = "cancelled", "未检测到语音"
                 return

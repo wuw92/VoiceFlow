@@ -12,6 +12,11 @@ from typing import Callable, Optional
 from pynput import keyboard, mouse
 
 from voiceflow.config import InputConfig
+from voiceflow.input.hotkey_spec import (
+    ALL_MODIFIER_VKS,
+    HotkeySpec,
+    parse_hotkey,
+)
 from voiceflow.logging_setup import logger
 
 _VK_CONTROL = 0x11
@@ -26,26 +31,12 @@ _KEY_UP_MSGS = (_WM_KEYUP, _WM_SYSKEYUP)
 _WM_XBUTTONDOWN = 0x020B
 _WM_XBUTTONUP = 0x020C
 
-_VK_MAP = {
-    "alt_gr": (0xA5,),
-    "right_alt": (0xA5,),
-    "alt_r": (0xA5,),
-    "alt_l": (0xA4,),
-    "caps_lock": (0x14,),
-    "right_ctrl": (0xA3,),
-    "ctrl_r": (0xA3,),
-    "right_shift": (0xA1,),
-    "shift_r": (0xA1,),
-    "f6": (0x75,),
-    "f7": (0x76,),
-    "f8": (0x77,),
-    "f9": (0x78,),
-    "f10": (0x79,),
-    "f11": (0x7A,),
-    "f12": (0x7B,),
-    "scroll_lock": (0x91,),
-    "pause": (0x13,),
-}
+
+def _win32_is_vk_down(vk: int) -> bool:
+    try:
+        return bool(ctypes.windll.user32.GetAsyncKeyState(int(vk)) & 0x8000)
+    except Exception:
+        return True
 
 
 def send_alt_menu_mask() -> None:
@@ -173,6 +164,7 @@ class HotkeyManager:
         on_cancel: Callable[[], None],
         on_esc_interrupt: Callable[[], None],
         is_busy_for_esc: Callable[[], bool],
+        is_vk_down: Optional[Callable[[int], bool]] = None,
     ):
         self._cfg = cfg
         self._on_start = on_start
@@ -180,6 +172,7 @@ class HotkeyManager:
         self._on_cancel = on_cancel
         self._on_esc_interrupt = on_esc_interrupt
         self._is_busy_for_esc = is_busy_for_esc
+        self._is_vk_down = is_vk_down
 
         self._lock = threading.Lock()
         # Single FIFO worker strictly preserves start -> stop -> cancel order
@@ -187,7 +180,51 @@ class HotkeyManager:
         self._sm = HotkeyStateMachine(mode=cfg.mode, hold_threshold_sec=cfg.hold_threshold_sec)
         self._kb_listener: Optional[keyboard.Listener] = None
         self._mouse_listener: Optional[mouse.Listener] = None
-        self._target_vks = _VK_MAP.get(cfg.key.lower(), ())
+        self._spec = self._compile_spec(cfg.key)
+        self._pressed_vks: set[int] = set()
+        self._suppress_up_vks: set[int] = set()
+        self._trigger_active = False
+        self._need_alt_mask = False
+        self._suspended_until = 0.0
+
+    @staticmethod
+    def _compile_spec(raw_key: str) -> HotkeySpec:
+        try:
+            return parse_hotkey(raw_key)
+        except ValueError:
+            return parse_hotkey("alt_gr")
+
+    def set_suspended(self, paused: bool, timeout_sec: float = 15.0) -> None:
+        """Temporarily pass all keys through while Settings UI records a new hotkey."""
+        with self._lock:
+            self._suspended_until = (time.monotonic() + max(1.0, float(timeout_sec))) if paused else 0.0
+            self._pressed_vks.clear()
+            self._suppress_up_vks.clear()
+            self._trigger_active = False
+            self._need_alt_mask = False
+
+    def _prune_stale_modifiers_locked(self, current_vk: int) -> None:
+        """Drop modifiers whose WM_KEYUP was lost across Win+L, UAC, or elevated windows."""
+        probe = self._is_vk_down
+        if probe is None:
+            if not isinstance(self._kb_listener, keyboard.Listener):
+                return
+            probe = _win32_is_vk_down
+        stale = [
+            m for m in (self._pressed_vks & ALL_MODIFIER_VKS)
+            if m != current_vk and m not in self._suppress_up_vks and not probe(m)
+        ]
+        for m in stale:
+            self._pressed_vks.discard(m)
+
+    def _is_suspended(self) -> bool:
+        until = self._suspended_until
+        if until <= 0.0:
+            return False
+        if time.monotonic() >= until:
+            self._suspended_until = 0.0
+            return False
+        return True
 
     def start(self) -> None:
         self.stop(shutdown_pool=False)
@@ -197,7 +234,7 @@ class HotkeyManager:
         self._kb_listener.daemon = True
         self._kb_listener.start()
 
-        if self._cfg.input_type == "mouse":
+        if self._spec.input_type == "mouse":
             self._mouse_listener = mouse.Listener(
                 win32_event_filter=self._mouse_event_filter,
             )
@@ -205,11 +242,17 @@ class HotkeyManager:
             self._mouse_listener.start()
 
         logger.info(
-            f"[HotkeyManager] Started: key={self._cfg.key} ({self._cfg.input_type}, vks={self._target_vks}), "
+            f"[HotkeyManager] Started: key={self._spec.canonical} ({self._spec.kind}, "
+            f"mods={self._spec.modifier_groups}, primary={self._spec.primary_vks}), "
             f"mode={self._cfg.mode}, suppress={self._cfg.suppress}"
         )
 
     def stop(self, *, shutdown_pool: bool = True) -> None:
+        with self._lock:
+            self._pressed_vks.clear()
+            self._suppress_up_vks.clear()
+            self._trigger_active = False
+            self._need_alt_mask = False
         if self._kb_listener is not None:
             try:
                 self._kb_listener.stop()
@@ -238,13 +281,19 @@ class HotkeyManager:
             ):
                 return
             self._cfg = cfg
-            self._target_vks = _VK_MAP.get(cfg.key.lower(), ())
+            self._spec = self._compile_spec(cfg.key)
             self._sm = HotkeyStateMachine(mode=cfg.mode, hold_threshold_sec=cfg.hold_threshold_sec)
+            self._pressed_vks.clear()
+            self._suppress_up_vks.clear()
+            self._trigger_active = False
+            self._need_alt_mask = False
         self.start()
 
     def reset_state(self) -> None:
         with self._lock:
+            # Keep _trigger_active intact if physically held so release clears _cancelled_while_held
             self._sm.force_reset()
+            self._need_alt_mask = False
 
     def _dispatch(self, fn: Callable[[], None]) -> None:
         def _safe():
@@ -257,8 +306,17 @@ class HotkeyManager:
         except RuntimeError:
             pass
 
+    def _dispatch_action(self, action: Optional[str]) -> None:
+        if action == "start":
+            self._dispatch(self._on_start)
+        elif action == "stop":
+            self._dispatch(self._on_stop)
+
     def _kb_event_filter(self, msg, data):
         if msg not in (_WM_KEYDOWN, _WM_KEYUP, _WM_SYSKEYDOWN, _WM_SYSKEYUP):
+            return True
+
+        if self._is_suspended():
             return True
 
         vk = int(getattr(data, "vkCode", 0))
@@ -268,6 +326,7 @@ class HotkeyManager:
         # 1) Esc (0x1B): lock-free check against controller flags (never blocks hook!)
         if vk == 0x1B:
             with self._lock:
+                # Preserve _trigger_active while held so physical release still calls _sm.on_release()
                 was_recording = self._sm.cancel_recording() if is_down else self._sm.is_recording
             if was_recording:
                 if is_down:
@@ -283,43 +342,143 @@ class HotkeyManager:
                 return True
             return True
 
-        # 2) Configured keyboard trigger
-        if self._cfg.input_type != "keyboard" or vk not in self._target_vks:
+        # Track live pressed VKs for chord / combo matching
+        with self._lock:
+            if is_down:
+                self._pressed_vks.add(vk)
+                self._prune_stale_modifiers_locked(vk)
+            elif is_up:
+                self._pressed_vks.discard(vk)
+            spec = self._spec
+
+        if spec.input_type != "keyboard":
             return True
 
-        if is_down:
-            with self._lock:
-                action = self._sm.on_press()
-            if action == "start":
-                self._dispatch(self._on_start)
-            elif action == "stop":
-                self._dispatch(self._on_stop)
-        elif is_up:
-            with self._lock:
-                action = self._sm.on_release()
-            if action == "stop":
-                self._dispatch(self._on_stop)
-            if vk in (0xA4, 0xA5):
-                self._dispatch(send_alt_menu_mask)
+        # 2a) Single keyboard key (standalone modifier or function/special key)
+        if spec.kind == "single":
+            if vk not in spec.primary_vks:
+                return True
+            if is_down:
+                with self._lock:
+                    action = self._sm.on_press()
+                self._dispatch_action(action)
+            elif is_up:
+                with self._lock:
+                    action = self._sm.on_release()
+                self._dispatch_action(action)
+                if spec.is_bare_alt:
+                    self._dispatch(send_alt_menu_mask)
+            if self._cfg.suppress and self._kb_listener:
+                self._kb_listener.suppress_event()
+            return True
 
-        if self._cfg.suppress and self._kb_listener:
-            self._kb_listener.suppress_event()
+        # 2b) Modifier-only chord (e.g. ctrl+win, ctrl+alt)
+        if spec.kind == "chord":
+            allowed_vks = {v for grp in spec.modifier_groups for v in grp}
+            if vk not in allowed_vks:
+                return True
+            should_suppress = False
+            send_mask = False
+            action: Optional[str] = None
+            with self._lock:
+                all_down = all(any(v in self._pressed_vks for v in grp) for grp in spec.modifier_groups)
+                extra_mods = (self._pressed_vks & ALL_MODIFIER_VKS) - allowed_vks
+                if is_down:
+                    if vk in self._suppress_up_vks:
+                        should_suppress = self._cfg.suppress
+                    elif all_down and not extra_mods:
+                        if not self._trigger_active:
+                            self._trigger_active = True
+                            action = self._sm.on_press()
+                            # If Alt is held unsuppressed without Ctrl, mask menu activation on Alt release
+                            alt_held = bool(self._pressed_vks & {0xA4, 0xA5})
+                            ctrl_held = bool(self._pressed_vks & {0xA2, 0xA3})
+                            if alt_held and not ctrl_held:
+                                self._need_alt_mask = True
+                        if self._cfg.suppress:
+                            self._suppress_up_vks.add(vk)
+                            should_suppress = True
+                elif is_up:
+                    if self._trigger_active and not all_down:
+                        self._trigger_active = False
+                        action = self._sm.on_release()
+                    if vk in (0xA4, 0xA5) and self._need_alt_mask:
+                        self._need_alt_mask = False
+                        send_mask = True
+                    if vk in self._suppress_up_vks:
+                        self._suppress_up_vks.discard(vk)
+                        should_suppress = self._cfg.suppress
+            self._dispatch_action(action)
+            if send_mask:
+                self._dispatch(send_alt_menu_mask)
+            if should_suppress and self._kb_listener:
+                self._kb_listener.suppress_event()
+            return True
+
+        # 2c) Modifier + primary key combo (e.g. alt+space, ctrl+shift+space)
+        if spec.kind == "combo":
+            allowed_mod_vks = {v for grp in spec.modifier_groups for v in grp}
+            should_suppress = False
+            send_mask = False
+            action = None
+            with self._lock:
+                if vk in spec.primary_vks:
+                    if is_down:
+                        if vk in self._suppress_up_vks:
+                            # Keep suppressing OS auto-repeats of an already-suppressed press
+                            should_suppress = self._cfg.suppress
+                        else:
+                            mods_ok = all(any(v in self._pressed_vks for v in grp) for grp in spec.modifier_groups)
+                            extra_mods = (self._pressed_vks & ALL_MODIFIER_VKS) - allowed_mod_vks
+                            if mods_ok and not extra_mods:
+                                if not self._trigger_active:
+                                    self._trigger_active = True
+                                    action = self._sm.on_press()
+                                    alt_held = bool(self._pressed_vks & {0xA4, 0xA5})
+                                    ctrl_held = bool(self._pressed_vks & {0xA2, 0xA3})
+                                    if alt_held and not ctrl_held:
+                                        self._need_alt_mask = True
+                                if self._cfg.suppress:
+                                    self._suppress_up_vks.add(vk)
+                                    should_suppress = True
+                    elif is_up:
+                        if self._trigger_active:
+                            self._trigger_active = False
+                            action = self._sm.on_release()
+                        if vk in self._suppress_up_vks:
+                            self._suppress_up_vks.discard(vk)
+                            should_suppress = self._cfg.suppress
+                elif is_up and vk in allowed_mod_vks:
+                    if self._trigger_active:
+                        mods_ok = all(any(v in self._pressed_vks for v in grp) for grp in spec.modifier_groups)
+                        if not mods_ok:
+                            self._trigger_active = False
+                            action = self._sm.on_release()
+                    if vk in (0xA4, 0xA5) and self._need_alt_mask:
+                        self._need_alt_mask = False
+                        send_mask = True
+            self._dispatch_action(action)
+            if send_mask:
+                self._dispatch(send_alt_menu_mask)
+            if should_suppress and self._kb_listener:
+                self._kb_listener.suppress_event()
+            return True
+
         return True
 
     def _mouse_event_filter(self, msg, data):
-        if self._cfg.input_type != "mouse" or msg not in (_WM_XBUTTONDOWN, _WM_XBUTTONUP):
+        if self._is_suspended():
+            return True
+        if self._spec.input_type != "mouse" or msg not in (_WM_XBUTTONDOWN, _WM_XBUTTONUP):
             return True
         xbtn = (int(getattr(data, "mouseData", 0)) >> 16) & 0xFFFF
-        want = 1 if self._cfg.key.lower() == "x1" else (2 if self._cfg.key.lower() == "x2" else 0)
+        want = 1 if self._spec.canonical == "x1" else (2 if self._spec.canonical == "x2" else 0)
         if xbtn != want:
             return True
 
         with self._lock:
             action = self._sm.on_press() if msg == _WM_XBUTTONDOWN else self._sm.on_release()
-        if action == "start":
-            self._dispatch(self._on_start)
-        elif action == "stop":
-            self._dispatch(self._on_stop)
+        self._dispatch_action(action)
 
         if self._cfg.suppress and self._mouse_listener:
             self._mouse_listener.suppress_event()

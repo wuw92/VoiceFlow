@@ -58,6 +58,22 @@ def clean_disfluencies(text: str) -> str:
     return s.strip()
 
 
+_INTERNAL_SENTENCE_END_RE = re.compile(r"[。！？!?]|\r?\n")
+
+
+def trim_trailing_period(text: str) -> str:
+    """Strip trailing '。' on single-sentence utterances; preserve it on multi-sentence/multi-line paragraphs."""
+    if not text:
+        return ""
+    s = text.rstrip()
+    if not s.endswith("。") or s.endswith("。。"):
+        return s
+    body = s[:-1]
+    if _INTERNAL_SENTENCE_END_RE.search(body):
+        return s
+    return body
+
+
 def needs_llm_polish(text: str, *, max_clean_chars: int = 24) -> Tuple[bool, str]:
     """
     Tier-0 fast-path router:

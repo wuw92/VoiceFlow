@@ -31,6 +31,16 @@ def test_lexicon_alias_guardrails_and_speculative_polisher(tmp_path):
     assert sanitize_asr_text("/sil 你好 <|zh|> 世界") == "你好 世界"
     assert sanitize_asr_text("sil") == ""
     assert clean_disfluencies("呃，你看看，慢慢来，谢谢。") == "你看看，慢慢来，谢谢。"
+    from voiceflow.polish.sanitizer import trim_trailing_period
+    assert trim_trailing_period("今天天气不错。") == "今天天气不错"
+    assert trim_trailing_period("我觉得不需要新开关，默认处理即可。") == "我觉得不需要新开关，默认处理即可"
+    assert trim_trailing_period("第一句。第二句。") == "第一句。第二句。"
+    assert trim_trailing_period("太好了！我们马上开始。") == "太好了！我们马上开始。"
+    assert trim_trailing_period("第一行\n第二行。") == "第一行\n第二行。"
+    assert trim_trailing_period("真的吗？") == "真的吗？"
+    assert trim_trailing_period("太棒了！") == "太棒了！"
+    assert trim_trailing_period("等等……") == "等等……"
+    assert trim_trailing_period("无语。。") == "无语。。"
     assert needs_llm_polish("今天天气不错。")[0] is False
     assert needs_llm_polish("呃，今天这个 FastAPI 性能有点问题。")[0] is True
 

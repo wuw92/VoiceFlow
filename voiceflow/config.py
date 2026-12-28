@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import psutil
 
 from voiceflow import DATA_DIR
+from voiceflow.input.hotkey_spec import normalize_hotkey
 from voiceflow.logging_setup import logger
 
 SETTINGS_PATH = DATA_DIR / "settings.json"
@@ -54,7 +55,7 @@ class PolishConfig:
 
 @dataclass(frozen=True)
 class InputConfig:
-    key: str = "alt_gr"                # "alt_gr" | "caps_lock" | "right_ctrl" | "f9" | "x2" | "x1"
+    key: str = "alt_gr"                # Single key, modifier chord (e.g. "ctrl+win"), combo ("alt+space"), or mouse ("x1"|"x2")
     mode: str = "auto"                 # "auto" | "hold" | "toggle"
     suppress: bool = True
     hold_threshold_sec: float = 0.35
@@ -146,7 +147,7 @@ class AppConfig:
         )
 
         inp = raw.get("input") if isinstance(raw.get("input"), dict) else {}
-        key = str(inp.get("key", "alt_gr")).strip().lower() or "alt_gr"
+        key = normalize_hotkey(str(inp.get("key", "alt_gr")), fallback="alt_gr")
         mode = str(inp.get("mode", "auto")).lower()
         if mode not in ("auto", "hold", "toggle"):
             mode = "auto"

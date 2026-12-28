@@ -108,6 +108,212 @@ def test_hotkey_state_machine_auto_hold_toggle():
         hk.stop()
 
 
+def test_hotkey_spec_parsing_validation_and_combos():
+    import pytest
+    from types import SimpleNamespace
+    from voiceflow.config import InputConfig
+    from voiceflow.input.hotkey import HotkeyManager
+    from voiceflow.input.hotkey_spec import parse_hotkey
+
+    # Canonicalization & bare-Alt flag
+    s_alt = parse_hotkey("right_alt")
+    assert s_alt.canonical == "alt_gr" and s_alt.kind == "single" and s_alt.is_bare_alt is True
+
+    s_rctrl = parse_hotkey("right_ctrl")
+    assert s_rctrl.canonical == "right_ctrl" and s_rctrl.kind == "single" and s_rctrl.is_bare_alt is False
+
+    s_chord = parse_hotkey("win+ctrl")
+    assert s_chord.canonical == "ctrl+win" and s_chord.kind == "chord" and s_chord.label == "Ctrl + Win" and s_chord.is_bare_alt is False
+
+    s_combo = parse_hotkey("shift+ctrl+space")
+    assert s_combo.canonical == "ctrl+shift+space" and s_combo.kind == "combo" and s_combo.label == "Ctrl + Shift + Space"
+
+    s_alt_space = parse_hotkey("alt+space")
+    assert s_alt_space.canonical == "alt+space" and s_alt_space.kind == "combo" and s_alt_space.is_bare_alt is False
+
+    s_f13 = parse_hotkey("F13")
+    assert s_f13.canonical == "f13" and s_f13.kind == "single"
+
+    # Guardrails reject unsafe or malformed keys
+    for bad in ("", "a", "space", "esc", "ctrl+esc", "ctrl", "x2+ctrl", "ctrl+a+b", "unknown_key"):
+        with pytest.raises(ValueError):
+            parse_hotkey(bad)
+
+    # Chord matching: ctrl+win (hold mode)
+    events = []
+    ev_start = threading.Event()
+    ev_stop = threading.Event()
+    hk_chord = HotkeyManager(
+        InputConfig(key="ctrl+win", mode="hold", suppress=True),
+        on_start=lambda: (events.append("start"), ev_start.set()),
+        on_stop=lambda: (events.append("stop"), ev_stop.set()),
+        on_cancel=lambda: events.append("cancel"),
+        on_esc_interrupt=lambda: events.append("esc"),
+        is_busy_for_esc=lambda: False,
+    )
+    suppressed = []
+    hk_chord._kb_listener = SimpleNamespace(suppress_event=lambda: suppressed.append(True), stop=lambda: None)
+    try:
+        hk_chord._kb_event_filter(0x0100, SimpleNamespace(vkCode=0xA2))  # LCtrl down
+        assert not ev_start.is_set()
+        hk_chord._kb_event_filter(0x0100, SimpleNamespace(vkCode=0x5B))  # LWin down -> fires start
+        assert ev_start.wait(timeout=2.0)
+        hk_chord._kb_event_filter(0x0101, SimpleNamespace(vkCode=0x5B))  # LWin up -> fires stop
+        assert ev_stop.wait(timeout=2.0)
+        hk_chord._kb_event_filter(0x0101, SimpleNamespace(vkCode=0xA2))  # LCtrl up
+        assert events == ["start", "stop"] and len(suppressed) == 2
+
+        # Suspended capture mode passes keys through without triggering
+        events.clear()
+        ev_start.clear()
+        hk_chord.set_suspended(True)
+        hk_chord._kb_event_filter(0x0100, SimpleNamespace(vkCode=0xA2))
+        hk_chord._kb_event_filter(0x0100, SimpleNamespace(vkCode=0x5B))
+        assert not ev_start.wait(timeout=0.1) and events == []
+    finally:
+        hk_chord.stop()
+
+    # Combo matching: ctrl+space rejects extra Shift, stops when Ctrl released early
+    events2 = []
+    ev_s2 = threading.Event()
+    ev_e2 = threading.Event()
+    hk_combo = HotkeyManager(
+        InputConfig(key="ctrl+space", mode="hold", suppress=True),
+        on_start=lambda: (events2.append("start"), ev_s2.set()),
+        on_stop=lambda: (events2.append("stop"), ev_e2.set()),
+        on_cancel=lambda: events2.append("cancel"),
+        on_esc_interrupt=lambda: events2.append("esc"),
+        is_busy_for_esc=lambda: False,
+    )
+    hk_combo._kb_listener = SimpleNamespace(suppress_event=lambda: None, stop=lambda: None)
+    try:
+        # Ctrl + Shift + Space must NOT trigger ctrl+space
+        hk_combo._kb_event_filter(0x0100, SimpleNamespace(vkCode=0xA2))  # LCtrl down
+        hk_combo._kb_event_filter(0x0100, SimpleNamespace(vkCode=0xA0))  # LShift down
+        hk_combo._kb_event_filter(0x0100, SimpleNamespace(vkCode=0x20))  # Space down
+        assert not ev_s2.wait(timeout=0.1)
+        hk_combo._kb_event_filter(0x0101, SimpleNamespace(vkCode=0x20))  # Space up
+        hk_combo._kb_event_filter(0x0101, SimpleNamespace(vkCode=0xA0))  # LShift up
+
+        # Exact Ctrl + Space triggers; releasing Ctrl first stops recording
+        hk_combo._kb_event_filter(0x0100, SimpleNamespace(vkCode=0x20))  # Space down
+        assert ev_s2.wait(timeout=2.0)
+        hk_combo._kb_event_filter(0x0101, SimpleNamespace(vkCode=0xA2))  # LCtrl up -> stops
+        assert ev_e2.wait(timeout=2.0)
+        hk_combo._kb_event_filter(0x0101, SimpleNamespace(vkCode=0x20))  # Space up
+        assert events2 == ["start", "stop"]
+    finally:
+        hk_combo.stop()
+
+
+def test_hotkey_chord_combo_edge_cases(monkeypatch):
+    """Regression tests for Esc-while-held, auto-repeat after early mod release, stale VKs, extra mods, and Alt mask."""
+    from types import SimpleNamespace
+    import voiceflow.input.hotkey as hk_mod
+    from voiceflow.config import InputConfig
+    from voiceflow.input.hotkey import HotkeyManager
+
+    # 1) Esc-while-held on combo must NOT jam the next trigger
+    ev_list = []
+    ev_s = threading.Event()
+    ev_c = threading.Event()
+    hk1 = HotkeyManager(
+        InputConfig(key="ctrl+space", mode="hold", suppress=True),
+        on_start=lambda: (ev_list.append("start"), ev_s.set()),
+        on_stop=lambda: ev_list.append("stop"),
+        on_cancel=lambda: (ev_list.append("cancel"), ev_c.set()),
+        on_esc_interrupt=lambda: None,
+        is_busy_for_esc=lambda: False,
+    )
+    sup1 = []
+    hk1._kb_listener = SimpleNamespace(suppress_event=lambda: sup1.append(True), stop=lambda: None)
+    try:
+        hk1._kb_event_filter(0x0100, SimpleNamespace(vkCode=0xA2))  # LCtrl down
+        hk1._kb_event_filter(0x0100, SimpleNamespace(vkCode=0x20))  # Space down -> start
+        assert ev_s.wait(timeout=2.0)
+        hk1._kb_event_filter(0x0100, SimpleNamespace(vkCode=0x1B))  # Esc down -> cancel
+        assert ev_c.wait(timeout=2.0)
+        hk1._kb_event_filter(0x0101, SimpleNamespace(vkCode=0x1B))  # Esc up
+        hk1._kb_event_filter(0x0101, SimpleNamespace(vkCode=0x20))  # Space up -> clears _cancelled_while_held
+        hk1._kb_event_filter(0x0101, SimpleNamespace(vkCode=0xA2))  # LCtrl up
+
+        ev_s.clear()
+        hk1._kb_event_filter(0x0100, SimpleNamespace(vkCode=0xA2))
+        hk1._kb_event_filter(0x0100, SimpleNamespace(vkCode=0x20))
+        assert ev_s.wait(timeout=2.0)
+        assert ev_list == ["start", "cancel", "start"]
+        hk1._kb_event_filter(0x0101, SimpleNamespace(vkCode=0x20))
+        hk1._kb_event_filter(0x0101, SimpleNamespace(vkCode=0xA2))
+
+        # 2) Auto-repeat of Space after early Ctrl release must stay suppressed until Space up
+        sup1.clear()
+        hk1._kb_event_filter(0x0100, SimpleNamespace(vkCode=0xA2))  # LCtrl down (not suppressed)
+        hk1._kb_event_filter(0x0100, SimpleNamespace(vkCode=0x20))  # Space down (suppressed #1)
+        hk1._kb_event_filter(0x0101, SimpleNamespace(vkCode=0xA2))  # LCtrl up (not suppressed)
+        hk1._kb_event_filter(0x0100, SimpleNamespace(vkCode=0x20))  # Space repeat down (MUST be suppressed #2)
+        hk1._kb_event_filter(0x0101, SimpleNamespace(vkCode=0x20))  # Space up (suppressed #3)
+        assert len(sup1) == 3
+    finally:
+        hk1.stop()
+
+    # 3) Stale LWin after Win+L pruned via is_vk_down, AND extra modifier (Shift+Ctrl+Win) rejected
+    phys_down = set()
+    ev_c2 = []
+    ev_s2 = threading.Event()
+    hk2 = HotkeyManager(
+        InputConfig(key="ctrl+win", mode="hold", suppress=True),
+        on_start=lambda: (ev_c2.append("start"), ev_s2.set()),
+        on_stop=lambda: ev_c2.append("stop"),
+        on_cancel=lambda: None,
+        on_esc_interrupt=lambda: None,
+        is_busy_for_esc=lambda: False,
+        is_vk_down=lambda vk: vk in phys_down,
+    )
+    hk2._kb_listener = SimpleNamespace(suppress_event=lambda: None, stop=lambda: None)
+    try:
+        # Simulate Win+L where LWin WM_KEYUP was lost
+        phys_down.add(0x5B)
+        hk2._kb_event_filter(0x0100, SimpleNamespace(vkCode=0x5B))  # LWin down
+        phys_down.discard(0x5B)  # LWin released while locked, no WM_KEYUP received
+        phys_down.add(0xA2)
+        hk2._kb_event_filter(0x0100, SimpleNamespace(vkCode=0xA2))  # Bare LCtrl down -> must NOT fire
+        assert not ev_s2.wait(timeout=0.1) and ev_c2 == []
+        phys_down.discard(0xA2)
+        hk2._kb_event_filter(0x0101, SimpleNamespace(vkCode=0xA2))
+
+        # Extra modifier Shift + Ctrl + Win must NOT fire ctrl+win
+        phys_down.update({0xA0, 0xA2, 0x5B})
+        hk2._kb_event_filter(0x0100, SimpleNamespace(vkCode=0xA0))
+        hk2._kb_event_filter(0x0100, SimpleNamespace(vkCode=0xA2))
+        hk2._kb_event_filter(0x0100, SimpleNamespace(vkCode=0x5B))
+        assert not ev_s2.wait(timeout=0.1) and ev_c2 == []
+    finally:
+        hk2.stop()
+
+    # 4) Alt+Space dispatches send_alt_menu_mask on Alt release to avoid activating menu bar
+    mask_ev = threading.Event()
+    monkeypatch.setattr(hk_mod, "send_alt_menu_mask", lambda: mask_ev.set())
+    ev_s3 = threading.Event()
+    hk3 = HotkeyManager(
+        InputConfig(key="alt+space", mode="hold", suppress=True),
+        on_start=lambda: ev_s3.set(),
+        on_stop=lambda: None,
+        on_cancel=lambda: None,
+        on_esc_interrupt=lambda: None,
+        is_busy_for_esc=lambda: False,
+    )
+    hk3._kb_listener = SimpleNamespace(suppress_event=lambda: None, stop=lambda: None)
+    try:
+        hk3._kb_event_filter(0x0104, SimpleNamespace(vkCode=0xA4))  # LAlt down
+        hk3._kb_event_filter(0x0104, SimpleNamespace(vkCode=0x20))  # Space down -> start
+        assert ev_s3.wait(timeout=2.0)
+        hk3._kb_event_filter(0x0105, SimpleNamespace(vkCode=0x20))  # Space up
+        hk3._kb_event_filter(0x0105, SimpleNamespace(vkCode=0xA4))  # LAlt up -> must send mask
+        assert mask_ev.wait(timeout=2.0)
+    finally:
+        hk3.stop()
+
+
 def test_asr_worker_exception_isolation_and_merge():
     full, delta = merge_transcript_segment("今天我们讨论语音输入延迟", "语音输入延迟优化方案", overlap=0.6)
     assert full == "今天我们讨论语音输入延迟优化方案" and delta == "优化方案"

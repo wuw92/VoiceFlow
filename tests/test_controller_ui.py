@@ -62,7 +62,7 @@ def test_end_to_end_controller_and_settings_web_csrf(tmp_path):
         deadline = time.monotonic() + 4.0
         while not delivered and time.monotonic() < deadline:
             time.sleep(0.03)
-        assert delivered == ["今天我们来测试全新语音输入架构。"]
+        assert delivered == ["今天我们来测试全新语音输入架构"]
         assert len(ctl.history.list_items()) == 1
         ctl.eval_ring.flush(timeout=2.0)
         assert ctl.eval_ring.stats()["count"] == 1
@@ -513,6 +513,18 @@ def test_unified_model_rows_and_field_level_settings_patch(tmp_path):
         assert res["ok"] is True and res["api_key_configured"] is True
         assert ctl.config.polish.api_key == "sk-secret-keep"
         assert res["config"]["polish"]["api_key"] == ""  # Never leaked back to browser
+
+        # 1b) Custom hotkey normalization & validation
+        hk_res = _post("/api/settings", {"input": {"key": "win+ctrl"}})
+        assert hk_res["ok"] is True
+        assert hk_res["config"]["input"]["key"] == "ctrl+win"
+        assert hk_res["hotkey_label"] == "Ctrl + Win"
+        assert hk_res["hotkey_bare_alt"] is False
+        assert _post("/api/hotkey/capture", {"active": True})["ok"] is True
+        assert _post("/api/hotkey/capture", {"active": False})["ok"] is True
+        with pytest.raises(urllib.error.HTTPError) as hk_exc:
+            _post("/api/settings", {"input": {"key": "a"}})
+        assert hk_exc.value.code == 400
 
         # 2) Removed /api/profile returns 404
         with pytest.raises(urllib.error.HTTPError) as exc:

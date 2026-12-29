@@ -290,28 +290,88 @@ def test_hotkey_chord_combo_edge_cases(monkeypatch):
     finally:
         hk2.stop()
 
-    # 4) Alt+Space dispatches send_alt_menu_mask on Alt release to avoid activating menu bar
-    mask_ev = threading.Event()
-    monkeypatch.setattr(hk_mod, "send_alt_menu_mask", lambda: mask_ev.set())
+    # 4) Alt+Space and Ctrl+Alt+F5 dispatch send_alt_menu_mask WHILE Alt is still held (before on_start)
+    order3 = []
     ev_s3 = threading.Event()
+    monkeypatch.setattr(hk_mod, "send_alt_menu_mask", lambda: order3.append("mask"))
     hk3 = HotkeyManager(
-        InputConfig(key="alt+space", mode="hold", suppress=True),
-        on_start=lambda: ev_s3.set(),
-        on_stop=lambda: None,
+        InputConfig(key="ctrl+alt+f5", mode="auto", suppress=True),
+        on_start=lambda: (order3.append("start"), ev_s3.set()),
+        on_stop=lambda: order3.append("stop"),
         on_cancel=lambda: None,
         on_esc_interrupt=lambda: None,
         is_busy_for_esc=lambda: False,
     )
     hk3._kb_listener = SimpleNamespace(suppress_event=lambda: None, stop=lambda: None)
     try:
+        hk3._kb_event_filter(0x0100, SimpleNamespace(vkCode=0xA2))  # LCtrl down
         hk3._kb_event_filter(0x0104, SimpleNamespace(vkCode=0xA4))  # LAlt down
-        hk3._kb_event_filter(0x0104, SimpleNamespace(vkCode=0x20))  # Space down -> start
+        hk3._kb_event_filter(0x0104, SimpleNamespace(vkCode=0x74))  # F5 down -> mask then start
         assert ev_s3.wait(timeout=2.0)
-        hk3._kb_event_filter(0x0105, SimpleNamespace(vkCode=0x20))  # Space up
-        hk3._kb_event_filter(0x0105, SimpleNamespace(vkCode=0xA4))  # LAlt up -> must send mask
-        assert mask_ev.wait(timeout=2.0)
+        assert order3 == ["mask", "start"]
+        # Synthetic vkE8 mask events must never pollute _pressed_vks
+        hk3._kb_event_filter(0x0100, SimpleNamespace(vkCode=0xE8))
+        assert 0xE8 not in hk3._pressed_vks
+        hk3._kb_event_filter(0x0105, SimpleNamespace(vkCode=0x74))  # F5 up
+        hk3._kb_event_filter(0x0101, SimpleNamespace(vkCode=0xA2))  # LCtrl up before LAlt
+        hk3._kb_event_filter(0x0105, SimpleNamespace(vkCode=0xA4))  # LAlt up
     finally:
         hk3.stop()
+
+
+def test_paste_waits_and_releases_interfering_modifiers():
+    """Regression: Ctrl+V must never be corrupted into Ctrl+Alt+V / Ctrl+Shift+V / Ctrl+Win+V."""
+    from voiceflow.platform.win32 import (
+        _KEYEVENTF_KEYUP,
+        _VK_CONTROL,
+        _VK_MENU_MASK,
+        _VK_V,
+        _build_ctrl_v_key_spec,
+        _wait_interfering_modifiers_released,
+    )
+
+    # Clean state: 0ms wait, standard 4-event Ctrl+V
+    assert _wait_interfering_modifiers_released(timeout_sec=0.2, poll_sec=0.005, probe=lambda vk: False) == []
+    assert _build_ctrl_v_key_spec([]) == [
+        (_VK_CONTROL, 0),
+        (_VK_V, 0),
+        (_VK_V, _KEYEVENTF_KEYUP),
+        (_VK_CONTROL, _KEYEVENTF_KEYUP),
+    ]
+
+    # Brief Alt release during tap-to-stop: waits until Alt lifts cleanly
+    polls = {"n": 0}
+    def _alt_releases_soon(vk: int) -> bool:
+        if vk == 0xA4:
+            polls["n"] += 1
+            return polls["n"] < 3
+        return False
+    assert _wait_interfering_modifiers_released(timeout_sec=0.2, poll_sec=0.005, probe=_alt_releases_soon) == []
+    assert polls["n"] >= 3
+
+    # Still-held Alt + Shift past timeout: emits vkE8 mask + KEYUPs before Ctrl+V
+    held = _wait_interfering_modifiers_released(timeout_sec=0.015, poll_sec=0.005, probe=lambda vk: vk in (0xA4, 0xA0))
+    assert held == [0xA4, 0xA0]
+    spec = _build_ctrl_v_key_spec(held)
+    assert spec == [
+        (_VK_MENU_MASK, 0),
+        (_VK_MENU_MASK, _KEYEVENTF_KEYUP),
+        (0xA4, _KEYEVENTF_KEYUP),
+        (0xA0, _KEYEVENTF_KEYUP),
+        (_VK_CONTROL, 0),
+        (_VK_V, 0),
+        (_VK_V, _KEYEVENTF_KEYUP),
+        (_VK_CONTROL, _KEYEVENTF_KEYUP),
+    ]
+
+    # Shift-only held: releases Shift without unnecessary vkE8 menu mask
+    assert _build_ctrl_v_key_spec([0xA0]) == [
+        (0xA0, _KEYEVENTF_KEYUP),
+        (_VK_CONTROL, 0),
+        (_VK_V, 0),
+        (_VK_V, _KEYEVENTF_KEYUP),
+        (_VK_CONTROL, _KEYEVENTF_KEYUP),
+    ]
 
 
 def test_asr_worker_exception_isolation_and_merge():

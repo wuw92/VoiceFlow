@@ -19,8 +19,9 @@ from voiceflow.input.hotkey_spec import (
 )
 from voiceflow.logging_setup import logger
 
-_VK_CONTROL = 0x11
+_VK_MENU_MASK = 0xE8
 _KEYEVENTF_KEYUP = 0x0002
+_MENU_MOD_VKS = frozenset({0xA4, 0xA5, 0x5B, 0x5C})
 
 _WM_KEYDOWN = 0x0100
 _WM_KEYUP = 0x0101
@@ -40,11 +41,11 @@ def _win32_is_vk_down(vk: int) -> bool:
 
 
 def send_alt_menu_mask() -> None:
-    """Send a synthetic Ctrl tap to prevent Windows from activating the menu bar on Right-Alt release."""
+    """Send an unassigned vkE8 tap while Alt/Win is held to prevent Windows menu bar / Start Menu activation."""
     try:
         user32 = ctypes.windll.user32
-        user32.keybd_event(_VK_CONTROL, 0, 0, 0)
-        user32.keybd_event(_VK_CONTROL, 0, _KEYEVENTF_KEYUP, 0)
+        user32.keybd_event(_VK_MENU_MASK, 0, 0, 0)
+        user32.keybd_event(_VK_MENU_MASK, 0, _KEYEVENTF_KEYUP, 0)
     except Exception:
         pass
 
@@ -184,7 +185,6 @@ class HotkeyManager:
         self._pressed_vks: set[int] = set()
         self._suppress_up_vks: set[int] = set()
         self._trigger_active = False
-        self._need_alt_mask = False
         self._suspended_until = 0.0
 
     @staticmethod
@@ -201,7 +201,6 @@ class HotkeyManager:
             self._pressed_vks.clear()
             self._suppress_up_vks.clear()
             self._trigger_active = False
-            self._need_alt_mask = False
 
     def _prune_stale_modifiers_locked(self, current_vk: int) -> None:
         """Drop modifiers whose WM_KEYUP was lost across Win+L, UAC, or elevated windows."""
@@ -252,7 +251,6 @@ class HotkeyManager:
             self._pressed_vks.clear()
             self._suppress_up_vks.clear()
             self._trigger_active = False
-            self._need_alt_mask = False
         if self._kb_listener is not None:
             try:
                 self._kb_listener.stop()
@@ -286,14 +284,12 @@ class HotkeyManager:
             self._pressed_vks.clear()
             self._suppress_up_vks.clear()
             self._trigger_active = False
-            self._need_alt_mask = False
         self.start()
 
     def reset_state(self) -> None:
         with self._lock:
             # Keep _trigger_active intact if physically held so release clears _cancelled_while_held
             self._sm.force_reset()
-            self._need_alt_mask = False
 
     def _dispatch(self, fn: Callable[[], None]) -> None:
         def _safe():
@@ -320,6 +316,8 @@ class HotkeyManager:
             return True
 
         vk = int(getattr(data, "vkCode", 0))
+        if vk == _VK_MENU_MASK:
+            return True
         is_down = msg in _KEY_DOWN_MSGS
         is_up = msg in _KEY_UP_MSGS
 
@@ -400,11 +398,11 @@ class HotkeyManager:
                     if not self._trigger_active:
                         self._trigger_active = True
                         action = self._sm.on_press()
-                        # If Alt is held unsuppressed without Ctrl, mask menu activation on Alt release
-                        alt_held = bool(self._pressed_vks & {0xA4, 0xA5})
-                        ctrl_held = bool(self._pressed_vks & {0xA2, 0xA3})
-                        if alt_held and not ctrl_held:
-                            self._need_alt_mask = True
+                        # Emit unassigned vkE8 mask WHILE Alt/Win is still held so releasing them
+                        # in any order (e.g. Ctrl up before Alt up on Ctrl+Alt+F5) never activates
+                        # the window menu bar or Start Menu.
+                        if self._cfg.suppress and (self._pressed_vks & _MENU_MOD_VKS):
+                            send_mask = True
                     if self._cfg.suppress:
                         self._suppress_up_vks.add(vk)
                         should_suppress = True
@@ -412,16 +410,13 @@ class HotkeyManager:
                 if self._trigger_active and ((not is_chord and is_activation_key) or not mods_ok):
                     self._trigger_active = False
                     action = self._sm.on_release()
-                if vk in (0xA4, 0xA5) and self._need_alt_mask:
-                    self._need_alt_mask = False
-                    send_mask = True
                 if is_activation_key and vk in self._suppress_up_vks:
                     self._suppress_up_vks.discard(vk)
                     should_suppress = self._cfg.suppress
 
-        self._dispatch_action(action)
         if send_mask:
             self._dispatch(send_alt_menu_mask)
+        self._dispatch_action(action)
         if should_suppress and self._kb_listener:
             self._kb_listener.suppress_event()
 

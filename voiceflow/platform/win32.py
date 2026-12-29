@@ -36,7 +36,17 @@ _TOKEN_ELEVATION = 20
 _ERROR_ACCESS_DENIED = 5
 _VK_CONTROL = 0x11
 _VK_V = 0x56
+_VK_MENU_MASK = 0xE8
 _KEYEVENTF_KEYUP = 0x0002
+_INTERFERING_MOD_VKS: Tuple[int, ...] = (
+    0xA4,  # VK_LMENU
+    0xA5,  # VK_RMENU
+    0xA0,  # VK_LSHIFT
+    0xA1,  # VK_RSHIFT
+    0x5B,  # VK_LWIN
+    0x5C,  # VK_RWIN
+)
+_MENU_MASK_MOD_VKS = frozenset({0xA4, 0xA5, 0x5B, 0x5C})
 
 
 @dataclass(frozen=True)
@@ -120,6 +130,8 @@ def _setup_win32_types():
     u32.IsClipboardFormatAvailable.restype = wintypes.BOOL
     u32.GetClipboardSequenceNumber.argtypes = []
     u32.GetClipboardSequenceNumber.restype = wintypes.DWORD
+    u32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    u32.GetAsyncKeyState.restype = ctypes.c_short
     return k32, u32, adv
 
 
@@ -447,21 +459,65 @@ def set_clipboard_text(text: str) -> bool:
         _U32.CloseClipboard()
 
 
-def _send_ctrl_v() -> bool:
-    """Inject Ctrl+V via SendInput and verify all 4 key events were accepted."""
-    events = (_INPUT * 4)()
-    spec = [
+def is_vk_down(vk: int) -> bool:
+    """Return True if the given virtual key is currently down according to Win32 GetAsyncKeyState."""
+    try:
+        return bool(_U32.GetAsyncKeyState(int(vk)) & 0x8000)
+    except Exception:
+        return False
+
+
+def _get_held_interfering_modifiers(probe: Callable[[int], bool] = is_vk_down) -> List[int]:
+    return [vk for vk in _INTERFERING_MOD_VKS if probe(vk)]
+
+
+def _wait_interfering_modifiers_released(
+    timeout_sec: float = 0.35,
+    poll_sec: float = 0.01,
+    *,
+    probe: Callable[[int], bool] = is_vk_down,
+) -> List[int]:
+    """Wait briefly for Alt/Shift/Win held from a combo hotkey to be released before injecting Ctrl+V."""
+    held = _get_held_interfering_modifiers(probe)
+    if not held:
+        return []
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    while held and time.monotonic() < deadline:
+        time.sleep(poll_sec)
+        held = _get_held_interfering_modifiers(probe)
+    return held
+
+
+def _build_ctrl_v_key_spec(held_interfering_vks: List[int]) -> List[Tuple[int, int]]:
+    """Build SendInput (vk, flags) sequence for a clean Ctrl+V, releasing any still-held Alt/Shift/Win first."""
+    spec: List[Tuple[int, int]] = []
+    if held_interfering_vks:
+        if any(vk in _MENU_MASK_MOD_VKS for vk in held_interfering_vks):
+            spec.append((_VK_MENU_MASK, 0))
+            spec.append((_VK_MENU_MASK, _KEYEVENTF_KEYUP))
+        for vk in held_interfering_vks:
+            spec.append((vk, _KEYEVENTF_KEYUP))
+    spec.extend([
         (_VK_CONTROL, 0),
         (_VK_V, 0),
         (_VK_V, _KEYEVENTF_KEYUP),
         (_VK_CONTROL, _KEYEVENTF_KEYUP),
-    ]
+    ])
+    return spec
+
+
+def _send_ctrl_v(held_interfering_vks: Optional[List[int]] = None) -> bool:
+    """Inject a clean Ctrl+V via SendInput (releasing any still-held Alt/Shift/Win) and verify acceptance."""
+    held = _get_held_interfering_modifiers() if held_interfering_vks is None else list(held_interfering_vks)
+    spec = _build_ctrl_v_key_spec(held)
+    n = len(spec)
+    events = (_INPUT * n)()
     for i, (vk, flags) in enumerate(spec):
         events[i].type = 1  # INPUT_KEYBOARD
         events[i].union.ki.wVk = vk
         events[i].union.ki.dwFlags = flags
-    sent = int(_U32.SendInput(4, events, ctypes.sizeof(_INPUT)))
-    return sent == 4
+    sent = int(_U32.SendInput(n, events, ctypes.sizeof(_INPUT)))
+    return sent == n
 
 
 class ClipboardPasteDeliverer:
@@ -519,6 +575,10 @@ class ClipboardPasteDeliverer:
             if not set_clipboard_text(formatted):
                 return DeliveryResult(ok=False, pasted=False, kept_in_clipboard=False, reason="clipboard_busy")
 
+            # Wait briefly for any Alt/Shift/Win still held from a combo hotkey so Ctrl+V is never
+            # corrupted into Ctrl+Alt+V / Ctrl+Shift+V / Ctrl+Win+V.
+            still_held = _wait_interfering_modifiers_released()
+
             # Re-verify foreground identity right before SendInput!
             safe_now, reason_now = self.check_safe_paste(target)
             if not safe_now:
@@ -530,7 +590,7 @@ class ClipboardPasteDeliverer:
                 )
 
             seq_after_set = int(_U32.GetClipboardSequenceNumber())
-            pasted_ok = _send_ctrl_v()
+            pasted_ok = _send_ctrl_v(still_held)
             if not pasted_ok:
                 return DeliveryResult(
                     ok=True, pasted=False, kept_in_clipboard=True, reason="sendinput_blocked", delivered_text=formatted

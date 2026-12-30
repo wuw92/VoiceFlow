@@ -67,17 +67,28 @@ def test_lexicon_alias_guardrails_and_speculative_polisher(tmp_path):
     from voiceflow.polish.sanitizer import is_filler_only
     assert is_filler_only("嗯。") is True and is_filler_only("うん。") is True and is_filler_only("好啊") is False
 
-    # Short 2-char CJK aliases require near-exact match (never falsely replace '后的' -> 'hook' or '衣服' -> 'diff')
+    # Short 2-char CJK aliases & <=5-letter English terms must not falsely corrupt everyday words
     alias_hot = tmp_path / "hotwords_alias.txt"
-    alias_hot.write_text("hook | 后课\ndiff | 力幅\nGraphQL | GQL\nPowerShell | power sharp ~~~ PowerSharp\nVoiceFlow\n", encoding="utf-8")
-    alias_store = LexiconStore(hotwords_path=alias_hot, rules_path=tmp_path / "rules_alias.txt")
+    alias_hot.write_text(
+        "hook | 后课\ndiff | 力幅\nRust\nlint\nGraphQL | GQL\nPowerShell | power sharp ~~~ PowerSharp\nVoiceFlow\n",
+        encoding="utf-8",
+    )
+    alias_rules = tmp_path / "rules_alias.txt"
+    alias_rules.write_text("C++ = CPlusPlus\nfoo.bar=baz\n", encoding="utf-8")
+    alias_store = LexiconStore(hotwords_path=alias_hot, rules_path=alias_rules)
     assert alias_store.apply("最后最后的这个好像不是。")[0] == "最后最后的这个好像不是。"
     assert alias_store.apply("几天之后的定时任务")[0] == "几天之后的定时任务"
     assert alias_store.apply("买件衣服和礼物")[0] == "买件衣服和礼物"
+    assert alias_store.apply("我去 look 一下那本 book")[0] == "我去 look 一下那本 book"
+    assert alias_store.apply("我 just 想 rest 一下，你 must trust linked list")[0] == "我 just 想 rest 一下，你 must trust linked list"
     assert alias_store.apply("这两种后课和新的力幅")[0] == "这两种hook和新的diff"
+    # Literal rule escaping & '=' without spaces (no regex corruption on C++ or foo.bar)
+    assert alias_store.apply("C++ is great and fooXbar != foo.bar")[0] == "CPlusPlus is great and fooXbar != baz"
     assert alias_store.list_polish_hotwords() == [
         "hook(误听: 后课)",
         "diff(误听: 力幅)",
+        "Rust",
+        "lint",
         "GraphQL(误听: GQL)",
         "PowerShell(误听: power sharp)",
         "VoiceFlow",
@@ -85,9 +96,19 @@ def test_lexicon_alias_guardrails_and_speculative_polisher(tmp_path):
 
     ok_neg, out_neg, r_neg = validate_polished_output("不要删除生产数据库", "删除生产数据库")
     assert ok_neg is False and r_neg == "negation_dropped" and out_neg == "不要删除生产数据库"
+    # Real negations ('没有'/'不是') caught while Chinese A-not-A questions ('能不能'/'要不要') are allowed
+    assert validate_polished_output("这里没有测试更大的值，不是预期行为。", "这里测试了更大的值，是预期行为。")[2] == "negation_dropped"
+    assert validate_polished_output("测试一下方案一能不能可行吗？", "测试一下方案一是否可行？")[0] is True
+    assert validate_polished_output("我们要不要重构一下？", "我们是否要重构一下？")[0] is True
+    # Natural spoken prefixes preserved when already present in raw; invented chat prefixes still rejected
+    assert validate_polished_output("好的，我们开始吧。", "好的，我们开始吧。")[0] is True
+    assert validate_polished_output("我们开始吧。", "好的，我们开始吧。")[2] == "chat_prefix"
+    # Short stutter dedup & self-correction digit retraction pass cleanly; real digit drop still rejected
+    assert validate_polished_output("可以的可以的。", "可以的。")[0] is True
+    assert validate_polished_output("我们先执行方案1，不对，改成方案2吧。", "我们先执行方案 2 吧。")[0] is True
     ok_num, _, r_num = validate_polished_output("请连接端口 6016 测试", "请连接端口测试")
     assert ok_num is False and r_num == "digits_mutated"
-    # Anti-translation guardrail: never let polisher translate English terms into Chinese, while allowing spelling merges
+    # Anti-translation guardrail: blocks floating->浮动, 2-letter lowercase tech acronyms (ui/pr/ci/go), and extra-EN bypass
     ok_en, out_en, r_en = validate_polished_output(
         "这里面有点多余，我们再floating直接设置不就好了吗？",
         "这里面有点多余，我们直接设置浮动不就好了吗？",
@@ -95,10 +116,14 @@ def test_lexicon_alias_guardrails_and_speculative_polisher(tmp_path):
     assert ok_en is False and r_en == "english_translated" and "floating" in out_en
     ok_en2, _, r_en2 = validate_polished_output("我们用 cache 和 PR 验证", "我们用缓存和 PR 验证")
     assert ok_en2 is False and r_en2 == "english_translated"
+    assert validate_polished_output("你改一下ui和pr的ci配置，用go写。", "你改一下界面和拉取请求的持续集成配置，用语言写。")[2] == "english_translated"
+    assert validate_polished_output("把floating改成固定值，参考api。", "把浮动改成固定值，参考API和Config。")[2] == "english_translated"
     ok_merge, out_merge, r_merge = validate_polished_output("这个 power sharp 导致 token 的 usage", "这个 PowerShell 导致 token 的 usage")
     assert ok_merge is True and r_merge == "ok" and "PowerShell" in out_merge
     ok_ok, _, r_ok = validate_polished_output("OK，我觉得这个方案很不错。", "我觉得这个方案很不错。")
     assert ok_ok is True and r_ok == "ok"
+    # Clean disfluencies fixes C++/C# spacing and stray spaces before ASCII punctuation
+    assert clean_disfluencies("在C++和C#里测试 Yes .") == "在 C++ 和 C# 里测试 Yes."
 
     # SpeculativePolisher hits speculative pause cache (~0ms release wait)
     provider_calls = []
@@ -447,6 +472,11 @@ def test_passive_correction_learner_diff_promotion_auto_badge_and_rejection(tmp_
     assert learner.observe_edit("c2", "打开非书发个消息", "打开飞书发个消息") == ["飞书"]
     assert "飞书" in store.list_hotwords() and "飞书" in learner.auto_learned_keys()
     assert "下飞" not in store.list_hotwords() and "开飞" not in store.list_hotwords()
+    # Rejecting promoted term must not leave orphan cross-word bigrams ('到飞') able to promote on future edits
+    learner.replace_hotwords([])
+    assert learner.observe_edit("c3", "发到非书群里", "发到飞书群里") == []
+    assert learner.observe_edit("c4", "发到非书群里", "发到飞书群里") == []
+    assert "到飞" not in store.list_hotwords() and "飞书" not in store.list_hotwords()
 
     assert learner.observe_edit("t1", "今天测一下微流性能", "今天测一下VoiceFlow性能") == []
     assert learner.observe_edit("t1", "今天测一下微流性能", "今天测一下VoiceFlow性能") == []  # Same take ignored

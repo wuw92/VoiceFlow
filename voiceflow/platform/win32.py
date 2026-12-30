@@ -38,6 +38,7 @@ _ERROR_ACCESS_DENIED = 5
 _VK_CONTROL = 0xA2  # Explicit VK_LCONTROL for deterministic Chromium/WebView2/IME shortcut handling
 _VK_V = 0x56
 _VK_MENU_MASK = 0xE8
+_KEYEVENTF_EXTENDEDKEY = 0x0001
 _KEYEVENTF_KEYUP = 0x0002
 _HWND_MESSAGE = wintypes.HWND(-3)
 _INTERFERING_MOD_VKS: Tuple[int, ...] = (
@@ -413,6 +414,31 @@ _CF_DIB = 8
 _CF_HDROP = 15
 _CLIP_TX_LOCK = threading.Lock()
 _CLIP_OWNER_HWND: Optional[int] = None
+_CLIP_OWNER_THREAD: Optional[threading.Thread] = None
+_CLIP_OWNER_REQ_Q: "queue.Queue[Tuple[threading.Event, List[Optional[int]]]]" = queue.Queue()
+
+
+def _clip_owner_thread_loop() -> None:
+    """Dedicated immortal thread owning the message-only clipboard HWND so ephemeral HTTP threads never orphan it."""
+    msg = wintypes.MSG()
+    while True:
+        ev, box = _CLIP_OWNER_REQ_Q.get()
+        hwnd_val: Optional[int] = None
+        try:
+            hinst = _K32.GetModuleHandleW(None)
+            hwnd = _U32.CreateWindowExW(0, "STATIC", "VFClipOwner", 0, 0, 0, 0, 0, _HWND_MESSAGE, None, hinst, None)
+            if hwnd:
+                hwnd_val = int(hwnd)
+        except Exception:
+            hwnd_val = None
+        box.append(hwnd_val)
+        ev.set()
+        # Drain any queued Win32 messages on this owner window without blocking the next creation request
+        try:
+            while _U32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+                pass
+        except Exception:
+            pass
 
 
 class _KEYBDINPUT(ctypes.Structure):
@@ -453,19 +479,19 @@ _K32.GetModuleHandleW.restype = wintypes.HMODULE
 
 
 def _get_clip_owner_hwnd() -> Optional[int]:
-    global _CLIP_OWNER_HWND
+    global _CLIP_OWNER_HWND, _CLIP_OWNER_THREAD
     if _CLIP_OWNER_HWND and _U32.IsWindow(_CLIP_OWNER_HWND):
         return _CLIP_OWNER_HWND
     _CLIP_OWNER_HWND = None
-    try:
-        hinst = _K32.GetModuleHandleW(None)
-        # HWND_MESSAGE creates a message-only window outside desktop Z-order that never stalls top-level broadcasts
-        hwnd = _U32.CreateWindowExW(0, "STATIC", "VFClipOwner", 0, 0, 0, 0, 0, _HWND_MESSAGE, None, hinst, None)
-        if hwnd:
-            _CLIP_OWNER_HWND = int(hwnd)
-            return _CLIP_OWNER_HWND
-    except Exception:
-        pass
+    if _CLIP_OWNER_THREAD is None or not _CLIP_OWNER_THREAD.is_alive():
+        _CLIP_OWNER_THREAD = threading.Thread(target=_clip_owner_thread_loop, daemon=True, name="vf-clip-owner")
+        _CLIP_OWNER_THREAD.start()
+    ev = threading.Event()
+    box: List[Optional[int]] = []
+    _CLIP_OWNER_REQ_Q.put((ev, box))
+    if ev.wait(timeout=1.0) and box and box[0]:
+        _CLIP_OWNER_HWND = box[0]
+        return _CLIP_OWNER_HWND
     return None
 
 
@@ -585,11 +611,16 @@ def _send_key_events(spec: List[Tuple[int, int]]) -> bool:
     for i, (vk, flags) in enumerate(spec):
         events[i].type = 1  # INPUT_KEYBOARD
         events[i].union.ki.wVk = vk
+        ext_flag = 0
         try:
-            events[i].union.ki.wScan = int(_U32.MapVirtualKeyW(vk, 0)) & 0xFFFF
+            # MAPVK_VK_TO_VSC_EX (4) distinguishes extended keys (Right Alt/Ctrl, Win) whose scan prefix is 0xE0/0xE1
+            sc_ex = int(_U32.MapVirtualKeyW(vk, 4))
+            events[i].union.ki.wScan = sc_ex & 0xFF
+            if (sc_ex & 0xFF00) in (0xE000, 0xE100):
+                ext_flag = _KEYEVENTF_EXTENDEDKEY
         except Exception:
             events[i].union.ki.wScan = 0
-        events[i].union.ki.dwFlags = flags
+        events[i].union.ki.dwFlags = flags | ext_flag
     return int(_U32.SendInput(n, events, ctypes.sizeof(_INPUT))) == n
 
 
@@ -633,6 +664,7 @@ class ClipboardPasteDeliverer:
         self._restore_delay = restore_delay_sec
         self._is_recording = is_recording
         self._gen = 0
+        self._first_paste = True
         self._saved_orig_text: Optional[str] = None
         self._restore_pending = False
         self._self_elevated = is_process_elevated(os.getpid())
@@ -666,6 +698,7 @@ class ClipboardPasteDeliverer:
             if not safe:
                 if not set_clipboard_text(formatted):
                     return DeliveryResult(ok=False, pasted=False, kept_in_clipboard=False, reason="clipboard_busy")
+                self._gen += 1
                 self._restore_pending = False
                 self._saved_orig_text = None
                 logger.info(f"[Deliver] Skipped auto-paste ({reason}); preserved in clipboard")
@@ -676,8 +709,10 @@ class ClipboardPasteDeliverer:
             if not set_clipboard_text(formatted):
                 return DeliveryResult(ok=False, pasted=False, kept_in_clipboard=False, reason="clipboard_busy")
 
-            # Brief settle after CloseClipboard so clipboard listeners & cross-process sync finish before Ctrl+V
-            time.sleep(0.02)
+            # Brief settle after CloseClipboard so clipboard listeners & cold RDP sync finish before Ctrl+V
+            settle = 0.05 if self._first_paste else 0.02
+            self._first_paste = False
+            time.sleep(settle)
 
             # Wait briefly for any Alt/Shift/Win still held from a combo hotkey so Ctrl+V is never
             # corrupted into Ctrl+Alt+V / Ctrl+Shift+V / Ctrl+Win+V.
@@ -688,6 +723,7 @@ class ClipboardPasteDeliverer:
             # Re-verify foreground identity right before SendInput!
             safe_now, reason_now = self.check_safe_paste(target)
             if not safe_now:
+                self._gen += 1
                 self._restore_pending = False
                 self._saved_orig_text = None
                 logger.info(f"[Deliver] Target changed before SendInput ({reason_now}); preserved in clipboard")
@@ -698,6 +734,9 @@ class ClipboardPasteDeliverer:
             seq_after_set = int(_U32.GetClipboardSequenceNumber())
             pasted_ok = _send_ctrl_v(still_held)
             if not pasted_ok:
+                self._gen += 1
+                self._restore_pending = False
+                self._saved_orig_text = None
                 return DeliveryResult(
                     ok=True, pasted=False, kept_in_clipboard=True, reason="sendinput_blocked", delivered_text=formatted
                 )
@@ -725,6 +764,10 @@ class ClipboardPasteDeliverer:
                             _U32.CloseClipboard()
 
                 threading.Thread(target=_restore_async, daemon=True, name="vf-clip-restore").start()
+            elif self._restore_pending:
+                self._gen += 1
+                self._restore_pending = False
+                self._saved_orig_text = None
 
         return DeliveryResult(
             ok=True, pasted=True, kept_in_clipboard=False, reason="ok", delivered_text=formatted

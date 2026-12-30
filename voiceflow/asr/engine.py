@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
 import queue
+import re
 import threading
 import time
 from typing import Callable, List, Optional, Protocol, Tuple, Union
@@ -31,6 +32,7 @@ _FUN_ASR_LANG = {
     "ko": "韩文",
     "yue": "粤语",
 }
+_JP_KANA_RE = re.compile(r"[\u3040-\u30ff]")
 
 
 class AsrEngine(Protocol):
@@ -80,14 +82,26 @@ class FunAsrNanoEngine:
     def transcribe(self, samples: np.ndarray, *, context: str = "", language: str = "auto") -> str:
         if samples is None or len(samples) == 0:
             return ""
+        pcm = samples.astype(np.float32, copy=False)
         mapped_lang = _FUN_ASR_LANG.get((language or "auto").lower())
         # Deterministic greedy decoding (temperature=0.0): ~10-15% faster & zero sampling drift
-        return self._pipeline.transcribe(
-            samples.astype(np.float32, copy=False),
+        text = self._pipeline.transcribe(
+            pcm,
             context=context or None,
             language=mapped_lang,
             temperature=0.0,
         )
+        # Guard against short-audio Japanese kana hallucination under language="auto" (e.g. '可以的' -> '悪いんだ')
+        if mapped_lang is None and len(pcm) < 48000 and text and _JP_KANA_RE.search(text):
+            retry = self._pipeline.transcribe(
+                pcm,
+                context=context or None,
+                language="中文",
+                temperature=0.0,
+            )
+            if retry and not _JP_KANA_RE.search(retry):
+                return retry
+        return text
 
     def update_hotwords(self, words: List[str]) -> None:
         if self._models and self._models.ctc_decoder:
@@ -227,15 +241,25 @@ def merge_transcript_segment(prev_text: str, seg_text: str, overlap: float = 0.0
         base = smooth_seam_period(base, dedup_seg)
         return join_text_fragments(base, dedup_seg), dedup_seg
 
-    # Overlap deduplication on boundary window
-    win = min(len(prev_text), len(seg), 24)
-    tail = prev_text[-win:]
-    head = seg[:win]
+    # Explicit suffix-of-prev / prefix-of-seg boundary overlap scan (never fooled by earlier interior repeats)
+    # Strip up to 2 trailing punctuation marks when matching across hard-cut seams ('很效率。' + '效率非常' -> '很效率非常')
+    prev_core = prev_text.rstrip("，,。！？!?；： ")
+    seg_core = seg.lstrip("，,。！？!?；： ")
+    max_k = min(len(prev_core), len(seg_core), 24)
+    # 1) Exact suffix == prefix (longest first)
+    for k in range(max_k, 1, -1):
+        if prev_core.endswith(seg_core[:k]):
+            delta = seg_core[k:]
+            return join_text_fragments(prev_core, delta), delta.strip()
+    # 2) Fuzzy near-boundary tolerance (1-char ASR jitter at cut edge, e.g. 2-char shift within 10-char window)
+    win = min(len(prev_core), len(seg_core), 12)
+    tail = prev_core[-win:]
+    head = seg_core[:win]
     match = SequenceMatcher(None, tail, head).find_longest_match(0, len(tail), 0, len(head))
-    if match.size >= 2 and (match.a + match.size >= len(tail) - 2) and match.b <= 2:
-        delta = seg[match.b + match.size:]
-        merged = prev_text[: len(prev_text) - (len(tail) - match.a - match.size)] + delta
-        return merged, delta.strip()
+    if match.size >= 2 and (match.a + match.size >= len(tail) - 1) and match.b <= 2:
+        delta = seg_core[match.b + match.size:]
+        keep = len(prev_core) - (len(tail) - match.a - match.size)
+        return join_text_fragments(prev_core[:keep], delta), delta.strip()
 
     base = smooth_seam_period(prev_text, seg)
     return join_text_fragments(base, seg), seg

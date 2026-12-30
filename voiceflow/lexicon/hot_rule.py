@@ -44,14 +44,25 @@ class RuleCorrector:
         """
         new_patterns = {}
 
-        for line in rule_text.splitlines():
-            if not line or line.startswith('#'):
+        for raw_line in rule_text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith('#') or '=' not in line:
                 continue
 
-            parts = line.split(' = ')
-            if len(parts) == 2:
-                pattern = parts[0].strip()
-                replacement = parts[1].strip().replace(r'\s', ' ')
+            src, dst = line.split('=', 1)
+            src = src.strip()
+            replacement = dst.strip().replace(r'\s', ' ')
+            if not src:
+                continue
+            if src.lower().startswith('re:'):
+                pattern = src[3:].strip()
+            else:
+                # Default to safe literal matching (handles C++, foo.bar, etc.) with ASCII word boundaries
+                escaped = re.escape(src)
+                prefix = r'(?<![A-Za-z0-9_])' if src[0].isascii() and src[0].isalnum() else ''
+                suffix = r'(?![A-Za-z0-9_])' if src[-1].isascii() and src[-1].isalnum() else ''
+                pattern = f'{prefix}{escaped}{suffix}'
+            if pattern:
                 new_patterns[pattern] = replacement
 
         with self._lock:
@@ -79,7 +90,11 @@ class RuleCorrector:
 
         for pattern, replacement in patterns.items():
             try:
-                result = re.sub(pattern, replacement, result)
+                # Use callable replacement for literal safety unless explicit regex backrefs exist
+                if re.search(r'\\[1-9g<]', replacement):
+                    result = re.sub(pattern, replacement, result)
+                else:
+                    result = re.sub(pattern, lambda _m, r=replacement: r, result)
             except Exception:
                 # 忽略无效的正则表达式
                 pass

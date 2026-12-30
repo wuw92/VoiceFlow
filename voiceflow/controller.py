@@ -58,7 +58,8 @@ from voiceflow.ui.hud import StatusHUD
 _ASR_CTX_TERM_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.\-+]{1,24}")
 _STOP_SENTINEL = object()
 _TAIL_DRAIN_FAST_SEC = 0.25        # Hard cap for local/low-latency microphones
-_TAIL_DRAIN_SLOW_SEC = 0.50        # Extended cap for high-latency virtual/slow-opening microphones
+_TAIL_DRAIN_SLOW_SEC = 0.38        # Extended cap for high-latency virtual/slow-opening microphones
+_TAIL_DRAIN_COLD_SEC = 1.0         # Extra grace when key released before cold stream's first frame arrives
 _TAIL_ALREADY_SILENT_MS = 120.0    # >= 120ms silent after observed speech -> 0ms drain wait
 _TAIL_DECAY_SILENT_MS = 96.0       # 3 consecutive quiet 32ms frames after observed speech -> early exit
 _MIC_FIRST_FRAME_TIMEOUT_SEC = 2.5 # Maximum wait for first PCM callback on cold mic open
@@ -98,6 +99,7 @@ class DictationSession:
     raw_audio_sec: float = 0.0
     vad_speech_frames: int = 0
     mic_live: bool = True
+    unexpected_eof: bool = False
     watchdog_timer: Optional[threading.Timer] = None
     lock: threading.Lock = field(default_factory=threading.Lock)
     finalized: bool = False
@@ -190,6 +192,7 @@ class DictationController:
         self._session_lock = threading.Lock()
         self._delivery_cond = threading.Condition(self._session_lock)
         self._recording_session: Optional[DictationSession] = None
+        self._starting_session: bool = False
         self._pending_sessions: List[DictationSession] = []
         self._esc_busy = threading.Event()
         self._shutting_down = threading.Event()
@@ -608,77 +611,95 @@ class DictationController:
         if self._shutting_down.is_set():
             return None
 
-        if not self.asr.is_ready:
-            if self.asr.loading_engine_name:
-                self.hud.show_error("正在加载识别模型")
-            elif self.asr.failed_engine_name:
-                self.hud.show_error("模型加载失败，请检查设置")
-            else:
-                self.hud.show_error("请先在设置中下载识别模型")
-            if self._hotkey:
-                self._hotkey.reset_state()
-            return None
+        # Check re-entry BEFORE calling self._audio.begin_session() so a duplicate start never kills an active take
+        with self._session_lock:
+            if self._recording_session is not None:
+                return self._recording_session.take_id
+            if self._starting_session or self._shutting_down.is_set():
+                return None
+            self._starting_session = True
 
-        self.asr.wake_async()
-
-        rt = self._snapshot_runtime()
-        cfg = rt.cfg
-
-        target = capture_window_identity_fast() if self._enable_hw_io else WindowSnapshot()
-        self.post_paste_observer.cancel(flush_for_target=target if self._enable_hw_io else None)
-        # Skip workspace/UIA context extraction when neither active ASR nor external polisher consumes it
-        active_eng = self.asr.current_engine_name or cfg.asr.engine
-        needs_context = (active_eng != "x_asr") or cfg.polish.context_enabled
-        initial_terms = extract_workspace_terms(target, max_terms=16, probe_process=False) if needs_context else []
-        asr_ctx = format_asr_context(initial_terms) if initial_terms else ""
-
-        if self._audio is not None:
-            audio_q = self._audio.begin_session()
-            if audio_q is None:
-                self.hud.show_error("无法使用麦克风，请检查设置")
+        audio_q: Optional["queue.Queue[Optional[np.ndarray]]"] = None
+        session_published = False
+        try:
+            if not self.asr.is_ready:
+                if self.asr.loading_engine_name:
+                    self.hud.show_error("正在加载识别模型")
+                elif self.asr.failed_engine_name:
+                    self.hud.show_error("模型加载失败，请检查设置")
+                else:
+                    self.hud.show_error("请先在设置中下载识别模型")
                 if self._hotkey:
                     self._hotkey.reset_state()
                 return None
-            mic_live = bool(getattr(self._audio, "has_live_frames", True))
-        else:
-            audio_q = queue.Queue()
-            mic_live = True
 
-        with self._session_lock:
-            if self._recording_session is not None or self._shutting_down.is_set():
-                existing = self._recording_session.take_id if self._recording_session else None
-                if self._audio is not None:
-                    self._audio.end_session(audio_q)
-                return existing
+            self.asr.wake_async()
 
-            hud_gen = self.hud.begin_generation()
-            polish_cancel = threading.Event()
-            sess = DictationSession(
-                take_id=uuid.uuid4().hex[:12],
-                hud_gen=hud_gen,
-                runtime=rt,
-                target=target,
-                asr_context=asr_ctx,
-                audio_q=audio_q,
-                polisher=None,
-                eval_allowed=cfg.storage.eval_ring_enabled,
-                eval_gen=self.eval_ring.current_generation(),
-                polish_cancel=polish_cancel,
-                ephemeral_terms=list(initial_terms),
-                mic_live=mic_live,
-            )
-            # Construct SessionPolisher only when a polish provider is genuinely active
-            if rt.provider is not None:
-                sess.polisher = SessionPolisher(
-                    rt.provider,
-                    cfg.polish,
-                    executor=self._polish_exec,
-                    context_getter=sess.current_context,
-                    cancel_event=polish_cancel,
-                    on_polished_update=lambda txt, g=hud_gen: self.hud.update_partial_text(txt, gen=g),
-                    extra_candidates_getter=sess.current_ephemeral_terms,
+            rt = self._snapshot_runtime()
+            cfg = rt.cfg
+
+            target = capture_window_identity_fast() if self._enable_hw_io else WindowSnapshot()
+            self.post_paste_observer.cancel(flush_for_target=target if self._enable_hw_io else None)
+            # Skip workspace/UIA context extraction when neither active ASR nor external polisher consumes it
+            active_eng = self.asr.current_engine_name or cfg.asr.engine
+            needs_context = (active_eng != "x_asr") or cfg.polish.context_enabled
+            initial_terms = extract_workspace_terms(target, max_terms=16, probe_process=False) if needs_context else []
+            asr_ctx = format_asr_context(initial_terms) if initial_terms else ""
+
+            if self._audio is not None:
+                audio_q = self._audio.begin_session()
+                if audio_q is None:
+                    self.hud.show_error("无法使用麦克风，请检查设置")
+                    if self._hotkey:
+                        self._hotkey.reset_state()
+                    return None
+                mic_live = bool(getattr(self._audio, "has_live_frames", True))
+            else:
+                audio_q = queue.Queue()
+                mic_live = True
+
+            with self._session_lock:
+                if self._recording_session is not None or self._shutting_down.is_set():
+                    existing = self._recording_session.take_id if self._recording_session else None
+                    if self._audio is not None and audio_q is not None:
+                        self._audio.end_session(audio_q)
+                    return existing
+
+                hud_gen = self.hud.begin_generation()
+                polish_cancel = threading.Event()
+                sess = DictationSession(
+                    take_id=uuid.uuid4().hex[:12],
+                    hud_gen=hud_gen,
+                    runtime=rt,
+                    target=target,
+                    asr_context=asr_ctx,
+                    audio_q=audio_q,
+                    polisher=None,
+                    eval_allowed=cfg.storage.eval_ring_enabled,
+                    eval_gen=self.eval_ring.current_generation(),
+                    polish_cancel=polish_cancel,
+                    ephemeral_terms=list(initial_terms),
+                    mic_live=mic_live,
                 )
-            self._recording_session = sess
+                # Construct SessionPolisher only when a polish provider is genuinely active
+                if rt.provider is not None:
+                    sess.polisher = SessionPolisher(
+                        rt.provider,
+                        cfg.polish,
+                        executor=self._polish_exec,
+                        context_getter=sess.current_context,
+                        cancel_event=polish_cancel,
+                        on_polished_update=lambda txt, g=hud_gen: self.hud.update_partial_text(txt, gen=g),
+                        extra_candidates_getter=sess.current_ephemeral_terms,
+                    )
+                self._recording_session = sess
+                session_published = True
+        finally:
+            with self._session_lock:
+                self._starting_session = False
+
+        if not session_published:
+            return None
 
         if mic_live:
             self.hud.show_recording(gen=sess.hud_gen)
@@ -792,6 +813,7 @@ class DictationController:
 
             drain_deadline: Optional[float] = None
             ended_audio = False
+            got_stop_sentinel = False
             mic_unresponsive = False
             try:
                 while not sess.cancel_event.is_set() and not self._shutting_down.is_set():
@@ -815,15 +837,25 @@ class DictationController:
 
                     if chunk is None:
                         ended_audio = True
+                        if not got_stop_sentinel and self._audio is not None:
+                            with self._session_lock:
+                                if self._recording_session is sess:
+                                    self._recording_session = None
+                                    self._pending_sessions.append(sess)
+                                    self._update_esc_flag_locked()
+                                    sess.unexpected_eof = True
                         break
                     if chunk is _STOP_SENTINEL:
+                        got_stop_sentinel = True
                         # Only exit at 0ms when speech was actually received and has already gone quiet;
-                        # otherwise drain in-flight audio (especially short phrases on high-latency devices).
+                        # otherwise drain in-flight audio (and grant extra grace if stream is still handshaking).
                         if chunker.has_seen_speech and chunker.trailing_silence_ms >= _TAIL_ALREADY_SILENT_MS:
                             break
                         if drain_deadline is None:
                             slow_dev = bool(self._audio is not None and getattr(self._audio, "is_slow_open_device", False))
                             cap_sec = _TAIL_DRAIN_SLOW_SEC if slow_dev else _TAIL_DRAIN_FAST_SEC
+                            if not sess.mic_live:
+                                cap_sec = max(cap_sec, _TAIL_DRAIN_COLD_SEC)
                             drain_deadline = time.monotonic() + cap_sec
                         continue
 
@@ -921,7 +953,7 @@ class DictationController:
             lex_delta, cands = self.lexicon.apply(raw_delta) if raw_delta else ("", [])
             with sess.lock:
                 if lex_delta:
-                    sess.lexicon_text, lex_delta = merge_transcript_segment(sess.lexicon_text, lex_delta, 0.0)
+                    sess.lexicon_text, lex_delta = merge_transcript_segment(sess.lexicon_text, lex_delta, res.overlap)
                 preview = sess.lexicon_text
 
             if not res.is_final:
@@ -999,10 +1031,13 @@ class DictationController:
                     f"vad_speech={sess.vad_speech_frames} mic_live={sess.mic_live}"
                 )
                 if sess.raw_audio_sec <= 0.0 and self._audio is not None:
-                    try:
-                        self._audio.stop()
-                    except Exception:
-                        pass
+                    # Only tear down genuinely unhealthy streams; keep a healthy handshaking stream alive for next take
+                    is_healthy_fn = getattr(self._audio, "is_healthy", None)
+                    if callable(is_healthy_fn) and not is_healthy_fn():
+                        try:
+                            self._audio.stop()
+                        except Exception:
+                            pass
                     hud_kind, hud_msg = "error", "未收到麦克风音频"
                 else:
                     hud_kind, hud_msg = "cancelled", "未检测到语音"
@@ -1126,4 +1161,4 @@ class DictationController:
             logger.error(f"[Dictation] Finalize error on take={sess.take_id}: {e}", exc_info=True)
             hud_kind, hud_msg = "error", "听写失败，请重试"
         finally:
-            self._finish_session(sess, hud_kind=hud_kind, hud_msg=hud_msg)
+            self._finish_session(sess, hud_kind=hud_kind, hud_msg=hud_msg, reset_hotkey=sess.unexpected_eof)

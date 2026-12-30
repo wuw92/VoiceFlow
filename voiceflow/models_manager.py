@@ -13,6 +13,7 @@ import tarfile
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -246,7 +247,19 @@ def _download_with_resume(
                 headers["Range"] = f"bytes={existing}-"
 
             req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            try:
+                resp_ctx = urllib.request.urlopen(req, timeout=timeout)
+            except urllib.error.HTTPError as he:
+                # HTTP 416 (Range Not Satisfiable): stale/oversized .part file — drop it and restart from byte 0
+                if he.code == 416 and existing > 0:
+                    part_file.unlink(missing_ok=True)
+                    existing = 0
+                    req = urllib.request.Request(url, headers={"User-Agent": "VoiceFlow/1.0"})
+                    resp_ctx = urllib.request.urlopen(req, timeout=timeout)
+                else:
+                    raise
+
+            with resp_ctx as resp:
                 status = getattr(resp, "status", 200)
                 raw_cl = resp.headers.get("Content-Length")
                 content_len = int(raw_cl) if (raw_cl and raw_cl.isdigit()) else 0
@@ -544,21 +557,23 @@ class ModelManager:
             else:
                 ext = ".tar.bz2" if spec.archive_format == "tar.bz2" else ".zip"
                 tmp_arch = self.models_dir / f".download_{spec.id}{ext}"
-                _download_with_resume(spec.urls, tmp_arch, on_progress=_progress, cancel_event=self._cancel)
-                with self._lock:
-                    self._states[spec.id].status = "extracting"
-                keep = (".dll",) if spec.kind == "runtime" else None
-                _safe_extract_staged(
-                    tmp_arch,
-                    spec.target_dir,
-                    spec.required_files,
-                    keep_exts=keep,
-                    archive_format=spec.archive_format,
-                )
                 try:
-                    tmp_arch.unlink(missing_ok=True)
-                except Exception:
-                    pass
+                    _download_with_resume(spec.urls, tmp_arch, on_progress=_progress, cancel_event=self._cancel)
+                    with self._lock:
+                        self._states[spec.id].status = "extracting"
+                    keep = (".dll",) if spec.kind == "runtime" else None
+                    _safe_extract_staged(
+                        tmp_arch,
+                        spec.target_dir,
+                        spec.required_files,
+                        keep_exts=keep,
+                        archive_format=spec.archive_format,
+                    )
+                finally:
+                    try:
+                        tmp_arch.unlink(missing_ok=True)
+                    except Exception:
+                        pass
                 if spec.kind == "runtime":
                     (spec.target_dir / "backend.json").write_text(
                         json.dumps({"backend": backend, "tag": LLAMA_CPP_RELEASE_TAG}, indent=2),

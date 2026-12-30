@@ -301,7 +301,7 @@ class SessionPolisher:
 
     def finalize(self, tail_segment: str = "", tail_candidates: Optional[List[str]] = None) -> PolishOutcome:
         """Merge all parallel blocks and tail segment under configurable timeout budget."""
-        t0 = time.perf_counter()
+        t0 = time.monotonic()
         deadline = t0 + max(1.2, self._cfg.timeout_sec + 0.35)
         tail = (tail_segment or "").strip()
 
@@ -410,7 +410,7 @@ class SessionPolisher:
                 aborted = True
 
         final_text = stitch_polished_blocks([p for p in parts_out if p])
-        wait_ms = (time.perf_counter() - t0) * 1000.0
+        wait_ms = (time.monotonic() - t0) * 1000.0
         return PolishOutcome(
             final_text=final_text,
             hit_speculative=hit_spec,

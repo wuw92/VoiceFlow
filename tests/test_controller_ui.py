@@ -549,6 +549,19 @@ def test_unified_model_rows_and_field_level_settings_patch(tmp_path):
         assert not (m / "X-ASR").exists()
         rows = {row["id"]: row for row in del_res["models"]}
         assert rows["x_asr"]["state"] == "not_installed"
+
+        # 4) Query-string GET routes, non-dict POST validation, uninstalled engine guard, and cross-host key isolation
+        with urllib.request.urlopen(url + "?tab=settings", timeout=3) as r_root:
+            assert r_root.status == 200
+        req_st = urllib.request.Request(url + "api/state?ts=123", headers={"X-Session-Token": web.token})
+        with urllib.request.urlopen(req_st, timeout=3) as r_st:
+            assert r_st.status == 200
+        with pytest.raises(urllib.error.HTTPError) as arr_exc:
+            _post("/api/settings", ["not-a-dict"])
+        assert arr_exc.value.code == 400
+        with pytest.raises(urllib.error.HTTPError) as uninst_exc:
+            _post("/api/settings", {"asr": {"engine": "x_asr"}})
+        assert uninst_exc.value.code == 400
     finally:
         web.stop()
         ctl.stop()
@@ -1069,13 +1082,17 @@ def test_adaptive_tail_drain_zero_wait_when_silent_and_captures_in_flight_speech
         q4.put(np.zeros(512 * 4, dtype=np.float32))
         assert done_ev.wait(timeout=2.0)
 
-        # 5) X-ASR with polish.context_enabled=False skips workspace term extraction completely
+        # 5) X-ASR with polish.context_enabled=False skips workspace term extraction completely; re-entrant start preserves active take
         ws_calls = []
         monkeypatch.setattr("voiceflow.controller.extract_workspace_terms", lambda *a, **kw: ws_calls.append(1) or [])
         stub_audio.has_live_frames = True
         done_ev.clear()
-        assert ctl.start_dictation() is not None
-        assert ws_calls == []
+        tid_a = ctl.start_dictation()
+        assert tid_a is not None and ws_calls == []
+        q_a = stub_audio.queues[-1]
+        # Duplicate start_dictation() while recording MUST NOT call begin_session() or kill active queue
+        assert ctl.start_dictation() == tid_a
+        assert stub_audio.queues[-1] is q_a and q_a.empty()
         ctl.cancel_dictation()
 
         # 6) AudioCapture.begin_session immediately sends EOF to any prior draining queue on back-to-back start

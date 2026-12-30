@@ -178,6 +178,7 @@ class VadSegmenter:
         self._speech_frames = 0
         self._total_speech_frames = 0
         self._trailing_silence = 0
+        self._post_cut_silence_ms: float = 0.0
         self._emitted_segments = 0
         self._incoming_overlap_frames = 0
 
@@ -196,6 +197,8 @@ class VadSegmenter:
     @property
     def trailing_silence_ms(self) -> float:
         """Trailing duration (ms) below the soft speech-envelope threshold (protects fading consonants)."""
+        if not self._frame_probs:
+            return self._post_cut_silence_ms
         soft = min(0.15, self._threshold * 0.3)
         sil = 0
         for p in reversed(self._frame_probs):
@@ -273,7 +276,7 @@ class VadSegmenter:
                     self._discard_prefix(n_frames)
                 else:
                     pause_idx = self._find_best_pause_frame()
-                    if pause_idx is not None and pause_idx < n_frames:
+                    if pause_idx is not None and pause_idx <= n_frames:
                         seg = self._consume_prefix(pause_idx, outgoing_overlap_frames=0)
                     else:
                         seg = self._consume_prefix(n_frames, outgoing_overlap_frames=self._hard_overlap_frames)
@@ -357,6 +360,11 @@ class VadSegmenter:
             self._emitted_segments += 1
 
         retained = min(outgoing_overlap_frames, cut_frames) if seg is not None else 0
+        # Preserve trailing silence memory across clean natural-pause cuts so immediate release still sees silence
+        if retained == 0 and cut_frames == len(self._frame_probs):
+            self._post_cut_silence_ms = self.trailing_silence_ms
+        else:
+            self._post_cut_silence_ms = 0.0
         keep_from = cut_frames - retained
         self._frames = self._frames[keep_from:]
         self._frame_speech = self._frame_speech[keep_from:]

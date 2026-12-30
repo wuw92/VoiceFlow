@@ -30,6 +30,7 @@ _ASCII_MULTI_RE = re.compile(r"^[A-Z][A-Za-z0-9]{1,20}(?: [A-Z][A-Za-z0-9]{1,20}
 _CJK_ONLY_RE = re.compile(r"^[\u4e00-\u9fff]{2,6}$")
 _TECH_SIGNAL_RE = re.compile(r"(?:[a-z][A-Z]|[A-Z]{2,}|[_\-.+#/]|\d)")
 _TRIM_PUNCT = " \t\r\n,.;:!?()[]{}\"'`~，。！？；：、（）【】《》“”‘’"
+_CJK_PARTICLE_CHARS = frozenset("的了在到是把被给和与开从向往为将去来个这那很也都就才还再不没")
 
 _EN_STOPWORDS = {
     "the", "and", "for", "with", "that", "this", "from", "have", "not", "are", "was", "were",
@@ -250,6 +251,9 @@ def extract_correction_candidates(delivered_text: str, after_window_text: str) -
             if ei2 < len(delivered) and ej2 < len(edited) and "\u4e00" <= delivered[ei2] <= "\u9fff" and delivered[ei2] == edited[ej2]:
                 sub_pairs.append((delivered[ei1 : ei2 + 1], edited[ej1 : ej2 + 1]))
             for sw, sr in sub_pairs:
+                # Skip cross-word fragments starting/ending with common function particles (e.g. '到飞' from '发到飞书')
+                if sr and (sr[0] in _CJK_PARTICLE_CHARS or sr[-1] in _CJK_PARTICLE_CHARS):
+                    continue
                 if _is_valid_learned_term(sw, sr):
                     k = sr.lower()
                     if k not in seen_right:
@@ -385,16 +389,32 @@ class PassiveCorrectionLearner:
             if changed:
                 self._save_locked()
 
+    def _prune_sibling_pending_locked(self, resolved_take_ids: Set[str]) -> None:
+        """Drop orphan co-occurring single-char bigram candidates whose only provenance was a resolved take."""
+        if not resolved_take_ids:
+            return
+        stale_keys = []
+        for k, rec in self._pending.items():
+            tids = set(rec.get("take_ids") or ())
+            if tids and tids.issubset(resolved_take_ids):
+                stale_keys.append(k)
+        for k in stale_keys:
+            self._pending.pop(k, None)
+
     def mark_rejected(self, terms: Iterable[str]) -> None:
         """User deleted term(s) from hotwords: remove auto tag and never auto-add them again."""
         keys = {parse_hotword_primary(t).lower() for t in terms if parse_hotword_primary(t)}
         if not keys:
             return
         with self._lock:
+            resolved_tids: Set[str] = set()
             for k in keys:
                 self._rejected.add(k)
                 self._auto_learned.pop(k, None)
-                self._pending.pop(k, None)
+                rec = self._pending.pop(k, None)
+                if rec:
+                    resolved_tids.update(rec.get("take_ids") or ())
+            self._prune_sibling_pending_locked(resolved_tids)
             self._save_locked()
 
     def observe_edit(self, take_id: str, delivered_text: str, after_window_text: str) -> List[str]:
@@ -411,6 +431,7 @@ class PassiveCorrectionLearner:
             if parse_hotword_primary(w)
         }
         to_promote: List[str] = []
+        promoted_tids: Set[str] = set()
         now = time.time()
 
         with self._lock:
@@ -425,6 +446,7 @@ class PassiveCorrectionLearner:
                         "term": right,
                         "count": 1,
                         "last_take_id": take_id,
+                        "take_ids": [take_id],
                         "last_seen": now,
                         "examples": [wrong],
                     }
@@ -436,6 +458,10 @@ class PassiveCorrectionLearner:
                     rec["term"] = right  # Prefer latest user casing
                     rec["count"] = int(rec.get("count", 0)) + 1
                     rec["last_take_id"] = take_id
+                    tids = list(rec.get("take_ids") or [])
+                    if take_id not in tids:
+                        tids.append(take_id)
+                        rec["take_ids"] = tids[-5:]
                     rec["last_seen"] = now
                     exs = list(rec.get("examples") or [])
                     if wrong not in exs:
@@ -445,9 +471,12 @@ class PassiveCorrectionLearner:
 
                 if int(rec["count"]) >= self._min_occurrences:
                     to_promote.append(rec["term"])
+                    promoted_tids.update(rec.get("take_ids") or [take_id])
                     self._pending.pop(key, None)
                     self._auto_learned[key] = rec["term"]
 
+            if promoted_tids:
+                self._prune_sibling_pending_locked(promoted_tids)
             if dirty:
                 self._save_locked()
 

@@ -319,11 +319,11 @@ class AudioCapture:
                         callback=self._callback,
                         finished_callback=self._on_stream_finished,
                     )
+                    self._started_at = time.monotonic()
                     stream.start()
                     self._stream = stream
                     self._resolved_device_name = str(dev_info.get("name", ""))
                     self._sample_rate = rate
-                    self._started_at = time.monotonic()
                     self._running = True
                     self._mark_stream_active(True)
                     logger.info(
@@ -427,6 +427,7 @@ class AudioCapture:
             was_running = self.is_running
             self.stop()
             with self._lock:
+                self._cold_open_sec = 0.0
                 self._preroll = deque(maxlen=max(2, self._preroll_ms // 50))
             return self.start() if was_running else True
         return True

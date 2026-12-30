@@ -212,6 +212,8 @@ class HotkeyManager:
         """Temporarily pass all keys through while Settings UI records a new hotkey."""
         with self._lock:
             self._suspended_until = (time.monotonic() + max(1.0, float(timeout_sec))) if paused else 0.0
+            if paused:
+                self._sm.force_reset()
             self._pressed_vks.clear()
             self._suppress_up_vks.clear()
             self._trigger_active = False

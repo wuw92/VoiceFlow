@@ -9,6 +9,7 @@ from pathlib import Path
 import secrets
 import threading
 from typing import Any, Dict, Optional
+from urllib.parse import urlparse
 import webbrowser
 
 from voiceflow.audio.capture import AudioCapture
@@ -792,7 +793,8 @@ class SettingsWebServer:
                     return json.loads(raw.decode("utf-8"))
 
                 def do_GET(self):
-                    if self.path == "/":
+                    route = urlparse(self.path).path
+                    if route == "/":
                         hk_json = json.dumps(export_browser_hotkey_tables(), ensure_ascii=False)
                         html = (
                             _HTML_PAGE
@@ -807,9 +809,9 @@ class SettingsWebServer:
                         self.end_headers()
                         self.wfile.write(html)
                         return
-                    if self.path in ("/favicon.png", "/favicon.ico"):
-                        fname = "voiceflow.png" if self.path.endswith(".png") else "voiceflow.ico"
-                        ctype = "image/png" if self.path.endswith(".png") else "image/x-icon"
+                    if route in ("/favicon.png", "/favicon.ico"):
+                        fname = "voiceflow.png" if route.endswith(".png") else "voiceflow.ico"
+                        ctype = "image/png" if route.endswith(".png") else "image/x-icon"
                         asset = _ASSETS_DIR / fname
                         if not asset.is_file():
                             self.send_error(404)
@@ -825,16 +827,16 @@ class SettingsWebServer:
                     if not self._auth_ok():
                         self._send_json(403, {"ok": False, "error": "Invalid session token"})
                         return
-                    if self.path == "/api/state":
+                    if route == "/api/state":
                         self._send_json(200, parent._build_state())
                         return
-                    if self.path == "/api/models":
+                    if route == "/api/models":
                         self._send_json(200, {"ok": True, "models": parent._ctl.list_model_rows()})
                         return
-                    if self.path == "/api/history":
+                    if route == "/api/history":
                         self._send_json(200, {"ok": True, "history": parent._ctl.history.list_items()})
                         return
-                    if self.path == "/api/audio/level":
+                    if route == "/api/audio/level":
                         self._send_json(200, {
                             "ok": True,
                             "level": round(parent._ctl.get_audio_level(), 3),
@@ -848,10 +850,20 @@ class SettingsWebServer:
                     if not self._auth_ok():
                         self._send_json(403, {"ok": False, "error": "Invalid session token"})
                         return
+                    route = urlparse(self.path).path
                     try:
                         body = self._read_json()
-                        if self.path == "/api/settings":
-                            inp = body.get("input") if isinstance(body, dict) else None
+                        if not isinstance(body, dict):
+                            self._send_json(400, {"ok": False, "error": "Expected JSON object"})
+                            return
+                        if route == "/api/settings":
+                            asr_patch = body.get("asr")
+                            if isinstance(asr_patch, dict) and "engine" in asr_patch:
+                                req_eng = str(asr_patch["engine"]).lower()
+                                if req_eng != parent._ctl.config.asr.engine and not parent._ctl.model_manager.asr_assets_ready(req_eng):
+                                    self._send_json(400, {"ok": False, "error": f"Model not installed: {req_eng}"})
+                                    return
+                            inp = body.get("input")
                             if isinstance(inp, dict) and "key" in inp:
                                 spec = parse_hotkey(str(inp["key"]))
                                 body = {**body, "input": {**inp, "key": spec.canonical}}
@@ -864,25 +876,32 @@ class SettingsWebServer:
                                 "api_key_configured": has_key,
                                 "polish_status": parent._polish_status(),
                             })
-                        elif self.path == "/api/hotkey/capture":
+                        elif route == "/api/hotkey/capture":
                             parent._ctl.set_hotkey_capture_mode(bool(body.get("active", False)))
                             self._send_json(200, {"ok": True})
-                        elif self.path == "/api/audio/test":
+                        elif route == "/api/audio/test":
                             want = bool(body.get("active", True))
                             active = parent._ctl.set_mic_test(want)
                             self._send_json(200, {"ok": True, "active": active})
-                        elif self.path == "/api/models/select":
+                        elif route == "/api/models/select":
                             mid = str(body.get("id", ""))
                             res = parent._ctl.select_or_install_model(mid)
                             self._send_json(200, {"ok": True, **res, "models": parent._ctl.list_model_rows()})
-                        elif self.path == "/api/models/delete":
+                        elif route == "/api/models/delete":
                             mid = str(body.get("id", ""))
                             ok = parent._ctl.delete_inactive_model(mid)
                             self._send_json(200 if ok else 400, {"ok": ok, "models": parent._ctl.list_model_rows()})
-                        elif self.path == "/api/polish/test":
-                            url = str(body.get("api_url", "")).strip() or parent._ctl.config.polish.api_url
+                        elif route == "/api/polish/test":
+                            saved_url = parent._ctl.config.polish.api_url
+                            req_url = str(body.get("api_url", "")).strip()
+                            url = req_url or saved_url
                             model = str(body.get("model", "")).strip() or parent._ctl.config.polish.model
-                            key = str(body.get("api_key", "")).strip() or parent._ctl.config.polish.api_key
+                            req_key = str(body.get("api_key", "")).strip()
+                            # Never leak saved API key to a different host when testing an unsaved endpoint
+                            same_host = (not req_url) or (
+                                (urlparse(req_url).hostname or "").lower() == (urlparse(saved_url).hostname or "").lower()
+                            )
+                            key = req_key or (parent._ctl.config.polish.api_key if same_host else "")
                             timeout = float(body.get("timeout_sec", parent._ctl.config.polish.timeout_sec) or 2.5)
                             prov = OpenAICompatProvider(model=model, api_url=url, api_key=key, timeout_sec=timeout)
                             try:
@@ -890,19 +909,19 @@ class SettingsWebServer:
                             finally:
                                 prov.close()
                             self._send_json(200, {"ok": True, "connected": ok, "message": msg})
-                        elif self.path == "/api/hotwords/add":
+                        elif route == "/api/hotwords/add":
                             items = parent._ctl.learner.add_manual_hotword(str(body.get("term", "")))
                             self._send_json(200, {"ok": True, "hotword_items": items})
-                        elif self.path == "/api/hotwords":
+                        elif route == "/api/hotwords":
                             items = parent._ctl.learner.replace_hotwords(list(body.get("hotwords") or []))
                             self._send_json(200, {"ok": True, "hotword_items": items})
-                        elif self.path == "/api/history/clear":
+                        elif route == "/api/history/clear":
                             parent._ctl.history.clear()
                             self._send_json(200, {"ok": True})
-                        elif self.path == "/api/eval/clear":
+                        elif route == "/api/eval/clear":
                             parent._ctl.eval_ring.clear()
                             self._send_json(200, {"ok": True, "eval_stats": parent._ctl.eval_ring.stats()})
-                        elif self.path == "/api/copy":
+                        elif route == "/api/copy":
                             ok = set_clipboard_text(str(body.get("text", "")))
                             self._send_json(200, {"ok": ok})
                         else:

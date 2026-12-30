@@ -381,11 +381,23 @@ def test_asr_worker_exception_isolation_and_merge():
     full0, delta0 = merge_transcript_segment("hello", "world", overlap=0.0)
     assert full0 == "hello world" and delta0 == "world"
 
-    # Cross-segment seam smoothing: spurious mid-sentence period after dangling opener / before continuation
+    # Hard-cut overlap dedup picks true suffix-prefix boundary even when earlier interior words repeat
+    m_ov, d_ov = merge_transcript_segment(
+        "一直反馈一下，改一个版本很效率。",
+        "效率非常低，一直说这个",
+        overlap=0.6,
+    )
+    assert m_ov == "一直反馈一下，改一个版本很效率非常低，一直说这个" and d_ov == "非常低，一直说这个"
+
+    # Cross-segment seam smoothing: dangling prepositions/verbs & long clause before '去'/'来'
     m1, d1 = merge_transcript_segment("其实。", "都没有针对我们当前的产品", overlap=0.0)
     assert m1 == "其实，都没有针对我们当前的产品" and d1 == "都没有针对我们当前的产品"
     m2, d2 = merge_transcript_segment("我觉得这个方案。", "还需要再改一下", overlap=0.0)
     assert m2 == "我觉得这个方案，还需要再改一下" and d2 == "还需要再改一下"
+    m3, _ = merge_transcript_segment("还是从。", "根本上去想一下", overlap=0.0)
+    assert m3 == "还是从，根本上去想一下"
+    m4, _ = merge_transcript_segment("你可以用一个独立的 session。", "去执行一下测试", overlap=0.0)
+    assert m4 == "你可以用一个独立的 session，去执行一下测试"
     # Genuine sentence boundaries must be preserved untouched
     m3, _ = merge_transcript_segment("代码已经提交了。", "明天开始开发。", overlap=0.0)
     assert m3 == "代码已经提交了。明天开始开发。"
@@ -988,8 +1000,12 @@ def test_x_asr_fbank_padding_and_detokenization():
         pt = padded.shape[0]
         assert pt >= max(raw_t, 23) and ((pt - 7) // 2) % 8 == 0
 
-    # SentencePiece U+2581 tokens drop CJK/punctuation spaces while preserving multi-word English spaces
+    # SentencePiece U+2581 tokens drop CJK/punctuation spaces and stray spaces before ASCII punct
     toks = ["▁我", "▁们", "▁，", "▁增", "▁加", "▁sub", "▁session", "▁和", "▁hook", "▁。"]
     assert detokenize_x_asr_tokens(toks) == "我们，增加sub session和hook。"
+    assert detokenize_x_asr_tokens(["▁Yes", "▁."]) == "Yes."
     assert detokenize_x_asr_tokens([]) == ""
+    # Zipformer2 feature pad uses log-zero floor (-23.02585), never high-energy 0.0
+    p0 = _pad_zipformer_features(np.full((10, 80), -10.0, dtype=np.float32))
+    assert float(p0[-1, 0]) < -20.0
 

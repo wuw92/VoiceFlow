@@ -14,7 +14,14 @@ import psutil
 _CJK_SPACE_RE = re.compile(
     r"(?<=[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])\s+|\s+(?=[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])"
 )
+_ASCII_PUNCT_SPACE_RE = re.compile(r"\s+([.,!?;:])")
 _MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
+# Match sherpa-onnx log-zero floor (-23.02585 = ln(1e-10)) so Zipformer2 never sees a high-energy 0.0 tail cliff
+_ZIPFORMER_LOG_PAD = -23.02585
+# Deterministic ultra-low ambient dither (~-80 dBFS) avoids exact 0.0 flat-cliff blank suppression at speech edges
+_EDGE_RNG = np.random.default_rng(42)
+_HEAD_SILENCE = (_EDGE_RNG.standard_normal(4000) * 1e-4).astype(np.float32)
+_TAIL_SILENCE = (_EDGE_RNG.standard_normal(5600) * 1e-4).astype(np.float32)
 
 
 class KaldiFbank80:
@@ -94,11 +101,12 @@ class KaldiFbank80:
 
 
 def detokenize_x_asr_tokens(tokens: List[str]) -> str:
-    """Join SentencePiece U+2581 tokens, removing redundant spaces adjacent to CJK chars/punctuation."""
+    """Join SentencePiece U+2581 tokens, removing redundant spaces around CJK chars/punctuation and before ASCII punct."""
     raw = "".join(tokens).replace("\u2581", " ").strip()
     if not raw:
         return ""
     cleaned = _CJK_SPACE_RE.sub("", raw)
+    cleaned = _ASCII_PUNCT_SPACE_RE.sub(r"\1", cleaned)
     return _MULTI_SPACE_RE.sub(" ", cleaned).strip()
 
 
@@ -112,7 +120,7 @@ def _pad_zipformer_features(feat: np.ndarray) -> np.ndarray:
     if new_t < min_t:
         new_t += 16
     if new_t > t_len:
-        feat = np.pad(feat, ((0, new_t - t_len), (0, 0)), mode="constant", constant_values=0.0)
+        feat = np.pad(feat, ((0, new_t - t_len), (0, 0)), mode="constant", constant_values=_ZIPFORMER_LOG_PAD)
     return np.ascontiguousarray(feat, dtype=np.float32)
 
 
@@ -182,10 +190,16 @@ class XAsrInference:
     def transcribe(self, samples: np.ndarray) -> str:
         if samples is None or len(samples) < 1600:
             return ""
-        # Pad 250ms head + 350ms tail silence (~16ms compute @ RTF 0.027) so Zipformer2 conv/right-context never clips boundary syllables
-        head = np.zeros(4000, dtype=np.float32)
-        tail = np.zeros(5600, dtype=np.float32)
-        wav = np.concatenate([head, np.asarray(samples, dtype=np.float32).reshape(-1), tail])
+        core = np.asarray(samples, dtype=np.float32).reshape(-1)
+        # Gentle peak-safe gain for very quiet speech (e.g. low-gain RDP mic) already confirmed by Silero VAD
+        rms = float(np.sqrt(np.mean(core * core)))
+        peak = float(np.max(np.abs(core))) if core.size else 0.0
+        if 0.001 <= rms < 0.012 and peak > 1e-4:
+            gain = min(3.5, 0.025 / rms, 0.85 / peak)
+            if gain > 1.05:
+                core = core * gain
+        # Pad 250ms head + 350ms tail with -80 dBFS ambient dither so Zipformer2 never suppresses boundary syllables
+        wav = np.concatenate([_HEAD_SILENCE, core, _TAIL_SILENCE])
         feat = self._fbank.extract(wav)
         t_real = feat.shape[0]
         if t_real == 0:

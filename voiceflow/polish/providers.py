@@ -285,8 +285,13 @@ class OpenAICompatProvider:
     ) -> str:
         if cancel_event.is_set() or not self._endpoint_url:
             return ""
-        if time.monotonic() < self._cooldown_until:
+        now = time.monotonic()
+        if now < self._cooldown_until:
             return ""
+        if self._cooldown_until > 0.0:
+            # Cooldown expired: grant a clean half-open window instead of re-tripping on 1 transient error
+            self._cooldown_until = 0.0
+            self._consecutive_failures = 0
         try:
             out = self._post_chat(
                 [

@@ -161,9 +161,11 @@ def test_github_release_mirrors_and_sync_model_download(tmp_path, monkeypatch):
     assert res_ready["ok"] is True and res_ready["engine"] == "x_asr" and res_ready["already_ready"] is True
 
     # Absent settings.json falls back to hardware recommendation; download failure returns ok=False non-blockingly
-    monkeypatch.setattr(mm, "_download_one", lambda spec, backend, on_progress_cb=None: False)
-    res_hw = mm.download_recommended_sync(settings_path=tmp_path / "missing_settings.json")
+    mm_empty = ModelManager(models_dir=tmp_path / "empty_m", runtime_dir=tmp_path / "empty_r")
+    monkeypatch.setattr(mm_empty, "_download_one", lambda spec, backend, on_progress_cb=None: False)
+    res_hw = mm_empty.download_recommended_sync(settings_path=tmp_path / "missing_settings.json")
     assert res_hw["ok"] is False and res_hw["engine"] in ("qwen3_asr", "fun_asr_nano", "x_asr")
+    monkeypatch.setattr(mm, "_download_one", lambda spec, backend, on_progress_cb=None: False)
     res_fail = mm.download_recommended_sync(model_id="qwen3_asr", settings_path=cfg_path)
     assert res_fail["ok"] is False and "qwen3_asr" in res_fail["failed"]
 

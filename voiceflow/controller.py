@@ -407,7 +407,6 @@ class DictationController:
             if cfg.asr.engine != "x_asr" or cfg.polish.context_enabled:
                 warm_uia_async()
 
-        self.lexicon.start_watching()
         self._reconcile_components(force_cfg=cfg)
 
         if missing:
@@ -449,7 +448,6 @@ class DictationController:
 
         if self._audio:
             self._audio.stop()
-        self.lexicon.stop_watching()
         self.hud.stop()
         self.model_manager.shutdown()
 
@@ -597,8 +595,76 @@ class DictationController:
             "entry": entry,
             "changed": changed,
             "history": self.history.list_items(),
-            "hotword_items": [{"text": w} for w in self.lexicon.list_hotwords()],
+            "hotword_items": self.list_hotword_items(),
         }
+
+    def list_hotword_items(self) -> List[Dict[str, Any]]:
+        return [{"text": w} for w in self.lexicon.list_hotwords()]
+
+    def add_hotword(self, term: str) -> List[Dict[str, Any]]:
+        self.lexicon.add_hotword(term)
+        return self.list_hotword_items()
+
+    def replace_hotwords(self, lines: List[str]) -> List[Dict[str, Any]]:
+        self.lexicon.save_hotwords(lines)
+        return self.list_hotword_items()
+
+    def list_history_items(self) -> List[Dict[str, Any]]:
+        return self.history.list_items()
+
+    def history_version(self) -> int:
+        return self.history.version
+
+    def clear_history(self) -> None:
+        self.history.clear()
+
+    def eval_stats(self) -> Dict[str, Any]:
+        return self.eval_ring.stats()
+
+    def clear_eval_ring(self) -> Dict[str, Any]:
+        self.eval_ring.clear()
+        return self.eval_ring.stats()
+
+    def list_audio_devices(self) -> List[Dict[str, Any]]:
+        return AudioCapture.list_input_devices()
+
+    def copy_text(self, text: str) -> bool:
+        return set_clipboard_text(text)
+
+    def polish_status(self) -> Dict[str, Any]:
+        prov = self.active_provider
+        return prov.status() if prov is not None else {"degraded": False, "error": ""}
+
+    def can_select_asr_engine(self, engine: str) -> bool:
+        req = (engine or "").lower()
+        return req == self.config.asr.engine or self.model_manager.asr_assets_ready(req)
+
+    def test_polish_connection(
+        self,
+        *,
+        api_url: str = "",
+        model: str = "",
+        api_key: str = "",
+        timeout_sec: Optional[float] = None,
+    ) -> Tuple[bool, str]:
+        from urllib.parse import urlparse
+
+        p = self.config.polish
+        req_url = (api_url or "").strip()
+        url = req_url or p.api_url
+        mdl = (model or "").strip() or p.model
+        req_key = (api_key or "").strip()
+        # Never leak saved API key to a different host when testing an unsaved endpoint
+        same_host = (not req_url) or (
+            (urlparse(req_url).hostname or "").lower() == (urlparse(p.api_url).hostname or "").lower()
+        )
+        key = req_key or (p.api_key if same_host else "")
+        timeout = float(timeout_sec or p.timeout_sec or 2.5)
+        prov = OpenAICompatProvider(model=mdl, api_url=url, api_key=key, timeout_sec=timeout)
+        try:
+            return prov.test_connection()
+        finally:
+            prov.close()
 
     def get_audio_level(self) -> float:
         return self._audio.current_level if self._audio is not None else 0.0
@@ -1006,6 +1072,49 @@ class DictationController:
                 self._delivery_cond.wait(timeout=min(0.1, rem))
         return False
 
+    def _record_history(
+        self,
+        sess: DictationSession,
+        final_text: str,
+        *,
+        pasted: bool,
+        note: str = "",
+        total_ms: Optional[float] = None,
+    ) -> None:
+        if total_ms is None:
+            total_ms = round((time.perf_counter() - (sess.stopped_at or sess.started_at)) * 1000.0, 1)
+        self.history.add(HistoryItem(
+            take_id=sess.take_id,
+            timestamp=time.time(),
+            raw_text=sess.asr_raw,
+            final_text=final_text,
+            app_name=sess.target.app_name,
+            duration_sec=round(sess.total_audio_sec, 2),
+            total_ms=total_ms,
+            pasted=pasted,
+            note=note,
+        ))
+
+    def _resolve_polish(
+        self,
+        sess: DictationSession,
+        full_lex: str,
+        tail_lex: str,
+        tail_cands: List[str],
+    ) -> Tuple[str, float, bool, bool, str]:
+        """Resolve final polished text (or clean fallback) and telemetry tuple."""
+        if sess.polisher is None:
+            return clean_disfluencies(full_lex), 0.0, False, False, "off"
+        if sess.polish_cancel.is_set():
+            sess.polisher.abort()
+            return clean_disfluencies(full_lex), 0.0, False, True, "esc_bypass"
+        self.hud.show_polishing(full_lex, gen=sess.hud_gen)
+        outcome = sess.polisher.finalize(tail_segment=tail_lex, tail_candidates=tail_cands)
+        if sess.polish_cancel.is_set() or outcome.aborted:
+            return clean_disfluencies(full_lex), outcome.wait_ms, outcome.hit_speculative, True, outcome.guardrail_reason
+        text = outcome.final_text or clean_disfluencies(full_lex)
+        return text, outcome.wait_ms, outcome.hit_speculative, False, outcome.guardrail_reason
+
     def _finalize_session(
         self,
         sess: DictationSession,
@@ -1025,17 +1134,7 @@ class DictationController:
             if asr_errors:
                 logger.warning(f"[Dictation] Take {sess.take_id} had ASR chunk error(s): {asr_errors}")
                 if full_lex:
-                    self.history.add(HistoryItem(
-                        take_id=sess.take_id,
-                        timestamp=time.time(),
-                        raw_text=sess.asr_raw,
-                        final_text=clean_disfluencies(full_lex),
-                        app_name=sess.target.app_name,
-                        duration_sec=round(sess.total_audio_sec, 2),
-                        total_ms=round((time.perf_counter() - (sess.stopped_at or sess.started_at)) * 1000.0, 1),
-                        pasted=False,
-                        note="incomplete",
-                    ))
+                    self._record_history(sess, clean_disfluencies(full_lex), pasted=False, note="incomplete")
                     hud_kind, hud_msg = "error", "已保存部分听写内容"
                 else:
                     hud_kind, hud_msg = "error", "听写失败，请重试"
@@ -1059,33 +1158,9 @@ class DictationController:
                     hud_kind, hud_msg = "cancelled", "未检测到语音"
                 return
 
-            # When no polisher is active or Esc interrupted, deliver clean_disfluencies(full_lex) untouched
-            if sess.polisher is None:
-                final_text = clean_disfluencies(full_lex)
-                outcome_wait = 0.0
-                hit_spec = False
-                aborted = False
-                guardrail_reason = "off"
-            elif sess.polish_cancel.is_set():
-                sess.polisher.abort()
-                final_text = clean_disfluencies(full_lex)
-                outcome_wait = 0.0
-                hit_spec = False
-                aborted = True
-                guardrail_reason = "esc_bypass"
-            else:
-                self.hud.show_polishing(full_lex, gen=sess.hud_gen)
-                outcome = sess.polisher.finalize(tail_segment=tail_lex, tail_candidates=tail_cands)
-                if sess.polish_cancel.is_set() or outcome.aborted:
-                    final_text = clean_disfluencies(full_lex)
-                    aborted = True
-                else:
-                    final_text = outcome.final_text or clean_disfluencies(full_lex)
-                    aborted = False
-                outcome_wait = outcome.wait_ms
-                hit_spec = outcome.hit_speculative
-                guardrail_reason = outcome.guardrail_reason
-
+            final_text, outcome_wait, hit_spec, aborted, guardrail_reason = self._resolve_polish(
+                sess, full_lex, tail_lex, tail_cands
+            )
             final_text = trim_trailing_period(final_text)
             if not final_text:
                 hud_kind, hud_msg = "cancelled", "未检测到语音"
@@ -1095,14 +1170,8 @@ class DictationController:
             total_ms = round((time.perf_counter() - release_base) * 1000.0, 1)
 
             if not self._wait_for_delivery_turn(sess):
-                # Always preserve completed text in history even if delivery timed out
                 if not self._shutting_down.is_set() and not sess.cancel_event.is_set():
-                    self.history.add(HistoryItem(
-                        take_id=sess.take_id, timestamp=time.time(), raw_text=sess.asr_raw,
-                        final_text=final_text, app_name=sess.target.app_name,
-                        duration_sec=round(sess.total_audio_sec, 2), total_ms=total_ms,
-                        pasted=False, note="delivery_failed",
-                    ))
+                    self._record_history(sess, final_text, pasted=False, note="delivery_failed", total_ms=total_ms)
                 return
 
             if self._shutting_down.is_set() or sess.cancel_event.is_set() or sess.finalized:
@@ -1110,35 +1179,21 @@ class DictationController:
 
             delivery = self._deliverer.deliver(final_text, sess.target)
             total_ms = round((time.perf_counter() - release_base) * 1000.0, 1)
+            delivered_text = delivery.delivered_text or final_text
 
             if delivery.pasted:
-                hud_kind, hud_msg = "done", ""
-                hist_note = ""
+                hud_kind, hud_msg, hist_note = "done", "", ""
             elif delivery.kept_in_clipboard:
                 if delivery.reason == "uipi_elevated":
-                    hud_kind, hud_msg = "copied", "管理员窗口限制，已复制，请 Ctrl+V"
-                    hist_note = "uipi_elevated"
+                    hud_kind, hud_msg, hist_note = "copied", "管理员窗口限制，已复制，请 Ctrl+V", "uipi_elevated"
                 elif delivery.reason == "window_switched":
-                    hud_kind, hud_msg = "copied", "窗口已切换，内容已复制"
-                    hist_note = "copied"
+                    hud_kind, hud_msg, hist_note = "copied", "窗口已切换，内容已复制", "copied"
                 else:
-                    hud_kind, hud_msg = "copied", "已复制，按 Ctrl+V 粘贴"
-                    hist_note = "copied"
+                    hud_kind, hud_msg, hist_note = "copied", "已复制，按 Ctrl+V 粘贴", "copied"
             else:
-                hud_kind, hud_msg = "error", "未能粘贴，请从最近听写复制"
-                hist_note = "delivery_failed"
+                hud_kind, hud_msg, hist_note = "error", "未能粘贴，请从最近听写复制", "delivery_failed"
 
-            self.history.add(HistoryItem(
-                take_id=sess.take_id,
-                timestamp=time.time(),
-                raw_text=sess.asr_raw,
-                final_text=delivery.delivered_text or final_text,
-                app_name=sess.target.app_name,
-                duration_sec=round(sess.total_audio_sec, 2),
-                total_ms=total_ms,
-                pasted=delivery.pasted,
-                note=hist_note,
-            ))
+            self._record_history(sess, delivered_text, pasted=delivery.pasted, note=hist_note, total_ms=total_ms)
 
             if sess.eval_allowed and sess.pcm_chunks and not self._shutting_down.is_set():
                 full_pcm = np.concatenate(sess.pcm_chunks)
@@ -1155,7 +1210,7 @@ class DictationController:
                         context=sess.asr_context,
                         asr_raw=sess.asr_raw,
                         lexicon_text=full_lex,
-                        final_text=delivery.delivered_text or final_text,
+                        final_text=delivered_text,
                         asr_ms=round(sess.total_asr_ms, 1),
                         polish_ms=outcome_wait,
                         total_ms=total_ms,

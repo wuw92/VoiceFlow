@@ -1,25 +1,60 @@
 # coding: utf-8
-"""Thread-safe hotwords & replacement rules store with atomic persistence and watchdog hot-reload."""
+"""Thread-safe hotwords & replacement rules store with atomic persistence."""
 
 from __future__ import annotations
 
 import re
 from pathlib import Path
 import threading
-import time
 from typing import Callable, List, Optional, Tuple
-
-from watchdog.events import FileSystemEventHandler
-from watchdog.observers import Observer
 
 from voiceflow import DATA_DIR
 from voiceflow.lexicon.hot_phoneme import PhonemeCorrector
-from voiceflow.lexicon.hot_rule import RuleCorrector
 from voiceflow.logging_setup import logger
 
 DEFAULT_HOTWORDS_PATH = DATA_DIR / "hotwords.txt"
 DEFAULT_RULES_PATH = DATA_DIR / "rules.txt"
 _NUM_SEQ_RE = re.compile(r"\d+(?:\.\d+)*")
+_BACKREF_RE = re.compile(r"\\[1-9g<]")
+
+
+def _compile_rules(rule_text: str) -> List[Tuple[re.Pattern, str, bool]]:
+    compiled: List[Tuple[re.Pattern, str, bool]] = []
+    for raw_line in rule_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        src, dst = line.split("=", 1)
+        src = src.strip()
+        replacement = dst.strip().replace(r"\s", " ")
+        if not src:
+            continue
+        if src.lower().startswith("re:"):
+            pat_str = src[3:].strip()
+        else:
+            escaped = re.escape(src)
+            pre = r"(?<![A-Za-z0-9_])" if src[0].isascii() and src[0].isalnum() else ""
+            suf = r"(?![A-Za-z0-9_])" if src[-1].isascii() and src[-1].isalnum() else ""
+            pat_str = f"{pre}{escaped}{suf}"
+        if not pat_str:
+            continue
+        try:
+            compiled.append((re.compile(pat_str), replacement, bool(_BACKREF_RE.search(replacement))))
+        except re.error:
+            pass
+    return compiled
+
+
+def _apply_rules(text: str, rules: List[Tuple[re.Pattern, str, bool]]) -> str:
+    if not text or not rules:
+        return text
+    result = text
+    for pat, repl, has_backref in rules:
+        try:
+            result = pat.sub(repl, result) if has_backref else pat.sub(lambda _m, r=repl: r, result)
+        except Exception:
+            pass
+    return result
 
 
 def parse_hotword_primary(line: str) -> str:
@@ -131,36 +166,8 @@ def append_hotword_safely(path: Path, term: str) -> bool:
     return True
 
 
-class _LexiconWatchHandler(FileSystemEventHandler):
-    def __init__(self, store: "LexiconStore"):
-        self._store = store
-        self._last_reload = 0.0
-
-    def _trigger(self, path_str: str) -> None:
-        name = Path(path_str).name.lower()
-        if name not in (self._store.hotwords_path.name.lower(), self._store.rules_path.name.lower()):
-            return
-        now = time.monotonic()
-        if now - self._last_reload < 0.25:
-            return
-        self._last_reload = now
-        self._store.reload()
-
-    def on_modified(self, event):
-        if not event.is_directory:
-            self._trigger(event.src_path)
-
-    def on_created(self, event):
-        if not event.is_directory:
-            self._trigger(event.src_path)
-
-    def on_moved(self, event):
-        if not event.is_directory:
-            self._trigger(getattr(event, "dest_path", event.src_path))
-
-
 class LexiconStore:
-    """Manages hotwords.txt and rules.txt with phoneme + rule correction and hot reload."""
+    """Manages hotwords.txt and rules.txt with phoneme + rule correction."""
 
     def __init__(
         self,
@@ -173,9 +180,8 @@ class LexiconStore:
         self._on_hotwords_changed = on_hotwords_changed
         self._lock = threading.RLock()
         self._phoneme = PhonemeCorrector(threshold=0.72, similar_threshold=0.55)
-        self._rules = RuleCorrector()
+        self._rules: List[Tuple[re.Pattern, str, bool]] = []
         self._raw_lines: List[str] = []
-        self._observer: Optional[Observer] = None
 
         self.hotwords_path.parent.mkdir(parents=True, exist_ok=True)
         if not self.hotwords_path.is_file():
@@ -189,7 +195,7 @@ class LexiconStore:
             hw_text = self.hotwords_path.read_text(encoding="utf-8", errors="ignore") if self.hotwords_path.is_file() else ""
             rule_text = self.rules_path.read_text(encoding="utf-8", errors="ignore") if self.rules_path.is_file() else ""
             self._phoneme.update_hotwords(hw_text)
-            self._rules.update_rules(rule_text)
+            self._rules = _compile_rules(rule_text)
             self._raw_lines = [
                 line.strip() for line in hw_text.splitlines()
                 if line.strip() and not line.strip().startswith("#")
@@ -298,7 +304,7 @@ class LexiconStore:
             # Reject fuzzy phoneme replacement if it alters any numeric/version sequence
             if _NUM_SEQ_RE.findall(phoneme_text) != _NUM_SEQ_RE.findall(text):
                 phoneme_text = text
-            corrected = self._rules.substitute(phoneme_text)
+            corrected = _apply_rules(phoneme_text, self._rules)
             candidates = [hw for _, hw, _ in (res.matches + res.similars)]
         seen: set[str] = set()
         unique_cands: List[str] = []
@@ -307,24 +313,3 @@ class LexiconStore:
                 seen.add(w)
                 unique_cands.append(w)
         return corrected, unique_cands[:10]
-
-    def start_watching(self) -> None:
-        if self._observer is not None:
-            return
-        try:
-            obs = Observer()
-            obs.schedule(_LexiconWatchHandler(self), str(self.hotwords_path.parent), recursive=False)
-            obs.daemon = True
-            obs.start()
-            self._observer = obs
-        except Exception as e:
-            logger.warning(f"[LexiconStore] watchdog start failed: {e}")
-
-    def stop_watching(self) -> None:
-        if self._observer is not None:
-            try:
-                self._observer.stop()
-                self._observer.join(timeout=2.0)
-            except Exception:
-                pass
-            self._observer = None

@@ -18,7 +18,7 @@ from voiceflow.input.hotkey_spec import (
     parse_hotkey,
 )
 from voiceflow.logging_setup import logger
-from voiceflow.platform.win32 import VOICEFLOW_SYNTHETIC_EXTRA_INFO
+from voiceflow.platform.win32 import VOICEFLOW_SYNTHETIC_EXTRA_INFO, is_vk_down as _win32_is_vk_down
 
 _VK_MENU_MASK = 0xE8
 _KEYEVENTF_KEYUP = 0x0002
@@ -41,13 +41,6 @@ def _is_own_injected_event(data, injected_flag: int) -> bool:
     if not (int(getattr(data, "flags", 0)) & injected_flag):
         return False
     return int(getattr(data, "dwExtraInfo", 0) or 0) == VOICEFLOW_SYNTHETIC_EXTRA_INFO
-
-
-def _win32_is_vk_down(vk: int) -> bool:
-    try:
-        return bool(ctypes.windll.user32.GetAsyncKeyState(int(vk)) & 0x8000)
-    except Exception:
-        return True
 
 
 def send_alt_menu_mask() -> None:

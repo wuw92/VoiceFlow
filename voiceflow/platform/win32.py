@@ -96,6 +96,14 @@ def _setup_win32_types():
     k32.OpenProcess.restype = wintypes.HANDLE
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     k32.CloseHandle.restype = wintypes.BOOL
+    k32.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateEventW.restype = wintypes.HANDLE
+    k32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.OpenEventW.restype = wintypes.HANDLE
+    k32.SetEvent.argtypes = [wintypes.HANDLE]
+    k32.SetEvent.restype = wintypes.BOOL
+    k32.WaitForMultipleObjects.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE), wintypes.BOOL, wintypes.DWORD]
+    k32.WaitForMultipleObjects.restype = wintypes.DWORD
     k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
     k32.GlobalAlloc.restype = wintypes.HGLOBAL
     k32.GlobalLock.argtypes = [wintypes.HGLOBAL]
@@ -808,20 +816,13 @@ def signal_named_event(name: str) -> bool:
     """Signal an existing Win32 Named Event without opening any network port or reading disk files."""
     if os.name != "nt":
         return False
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
-    k32.OpenEventW.restype = wintypes.HANDLE
-    k32.SetEvent.argtypes = [wintypes.HANDLE]
-    k32.SetEvent.restype = wintypes.BOOL
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    k32.CloseHandle.restype = wintypes.BOOL
-    h = k32.OpenEventW(_EVENT_MODIFY_STATE, False, name)
+    h = _K32.OpenEventW(_EVENT_MODIFY_STATE, False, name)
     if not h:
         return False
     try:
-        return bool(k32.SetEvent(h))
+        return bool(_K32.SetEvent(h))
     finally:
-        k32.CloseHandle(h)
+        _K32.CloseHandle(h)
 
 
 class NamedEventListener:
@@ -829,7 +830,6 @@ class NamedEventListener:
 
     def __init__(self, handlers: Dict[str, Callable[[], None]]):
         self._handlers = list(handlers.items())
-        self._k32 = None
         self._stop_handle = None
         self._event_handles: List[int] = []
         self._thread: Optional[threading.Thread] = None
@@ -837,19 +837,8 @@ class NamedEventListener:
     def start(self) -> None:
         if os.name != "nt" or not self._handlers or self._thread is not None:
             return
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
-        k32.CreateEventW.restype = wintypes.HANDLE
-        k32.SetEvent.argtypes = [wintypes.HANDLE]
-        k32.SetEvent.restype = wintypes.BOOL
-        k32.WaitForMultipleObjects.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE), wintypes.BOOL, wintypes.DWORD]
-        k32.WaitForMultipleObjects.restype = wintypes.DWORD
-        k32.CloseHandle.argtypes = [wintypes.HANDLE]
-        k32.CloseHandle.restype = wintypes.BOOL
-        self._k32 = k32
-
-        self._stop_handle = k32.CreateEventW(None, True, False, None)
-        self._event_handles = [k32.CreateEventW(None, False, False, name) for name, _ in self._handlers]
+        self._stop_handle = _K32.CreateEventW(None, True, False, None)
+        self._event_handles = [_K32.CreateEventW(None, False, False, name) for name, _ in self._handlers]
         if not self._stop_handle or not all(self._event_handles):
             self._close_handles()
             return
@@ -861,7 +850,7 @@ class NamedEventListener:
         handles = [self._stop_handle, *self._event_handles]
         arr = (wintypes.HANDLE * len(handles))(*handles)
         while True:
-            res = int(self._k32.WaitForMultipleObjects(len(handles), arr, False, _INFINITE))
+            res = int(_K32.WaitForMultipleObjects(len(handles), arr, False, _INFINITE))
             idx = res - _WAIT_OBJECT_0
             if idx == 0 or idx < 0 or idx >= len(handles):
                 break
@@ -872,21 +861,19 @@ class NamedEventListener:
                 logger.warning(f"[NamedEventListener] Handler error: {e}")
 
     def _close_handles(self) -> None:
-        if self._k32 is None:
-            return
         for h in [self._stop_handle, *self._event_handles]:
             if h:
                 try:
-                    self._k32.CloseHandle(h)
+                    _K32.CloseHandle(h)
                 except Exception:
                     pass
         self._stop_handle = None
         self._event_handles = []
 
     def stop(self) -> None:
-        if self._k32 is not None and self._stop_handle:
+        if self._stop_handle:
             try:
-                self._k32.SetEvent(self._stop_handle)
+                _K32.SetEvent(self._stop_handle)
             except Exception:
                 pass
         if self._thread is not None:

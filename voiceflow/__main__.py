@@ -25,14 +25,25 @@ def _install_thread_excepthook(logger) -> None:
     threading.excepthook = _hook
 
 
+_K32_SINGLETON = None
+
+
+def _get_k32():
+    global _K32_SINGLETON
+    if _K32_SINGLETON is None:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        _K32_SINGLETON = k32
+    return _K32_SINGLETON
+
+
 def _acquire_single_instance_mutex(name: str = "Local\\VoiceFlowSingleInstance"):
     if os.name != "nt":
         return None
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
-    k32.CreateMutexW.restype = wintypes.HANDLE
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    k32.CloseHandle.restype = wintypes.BOOL
+    k32 = _get_k32()
     ctypes.set_last_error(0)
     handle = k32.CreateMutexW(None, False, name)
     if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
@@ -46,10 +57,7 @@ def _release_single_instance_mutex(handle) -> None:
     if os.name != "nt" or not handle:
         return
     try:
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.CloseHandle.argtypes = [wintypes.HANDLE]
-        k32.CloseHandle.restype = wintypes.BOOL
-        k32.CloseHandle(handle)
+        _get_k32().CloseHandle(handle)
     except Exception:
         pass
 

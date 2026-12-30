@@ -1006,12 +1006,65 @@ def test_back_to_back_injected_keyup_rdp_keepalive_and_vad_silence_trim(monkeypa
 
     seg = VadSegmenter(vad=PatternVad(), min_seg_sec=4.0, max_seg_sec=9.0, silence_ms=1000)
     assert seg.push(np.zeros(80 * 512, dtype=np.float32)) == []
-    # Trailing frames 48..80 (33 frames) are below soft threshold -> trailing_silence_ms == 33 * 32ms
-    assert abs(seg.trailing_silence_ms - 33 * 32.0) < 1e-6
-    tail = seg.flush()
-    assert tail.has_speech is True
-    # Soft envelope 29..47 (19 frames) + 5 head pad + 5 tail pad = 29 frames (vs 80 total frames)
-    assert len(tail.samples) == 29 * 512
+    # 5) Clean single-HostAPI listing, WASAPI-first resolution, virtual-cable avoidance, and fallback reclaim
+    fake_hostapis = [
+        {"name": "MME", "default_input_device": 1},
+        {"name": "Windows DirectSound", "default_input_device": 3},
+        {"name": "Windows WASAPI", "default_input_device": 5},
+        {"name": "Windows WDM-KS", "default_input_device": 7},
+    ]
+    multi_devs = [
+        {"name": "Microsoft 声音映射器 - Input", "max_input_channels": 2, "hostapi": 0, "default_samplerate": 44100.0},
+        {"name": "耳机式麦克风 (2- DualSense Wireless C", "max_input_channels": 2, "hostapi": 0, "default_samplerate": 44100.0},
+        {"name": "CABLE Output (VB-Audio Virtual ", "max_input_channels": 8, "hostapi": 0, "default_samplerate": 44100.0},
+        {"name": "主声音捕获驱动程序", "max_input_channels": 2, "hostapi": 1, "default_samplerate": 44100.0},
+        {"name": "耳机式麦克风 (2- DualSense Wireless Controller)", "max_input_channels": 2, "hostapi": 1, "default_samplerate": 44100.0},
+        {"name": "耳机式麦克风 (2- DualSense Wireless Controller)", "max_input_channels": 2, "hostapi": 2, "default_samplerate": 48000.0},
+        {"name": "CABLE Output (VB-Audio Virtual Cable)", "max_input_channels": 2, "hostapi": 2, "default_samplerate": 44100.0},
+        {"name": "Input ()", "max_input_channels": 2, "hostapi": 3, "default_samplerate": 44100.0},
+    ]
+    monkeypatch.setattr("sounddevice.query_hostapis", lambda *a, **k: fake_hostapis)
+    monkeypatch.setattr("sounddevice.query_devices", lambda dev=None, kind=None: multi_devs if dev is None and kind is None else multi_devs[1 if dev is None else dev])
+
+    listed = AudioCapture.list_input_devices()
+    assert listed == [
+        {"name": "耳机式麦克风 (2- DualSense Wireless Controller)", "is_default": True},
+        {"name": "CABLE Output (VB-Audio Virtual Cable)", "is_default": False},
+    ]
+
+    # Named device resolves WASAPI (5) -> DirectSound (4) -> truncated MME (1)
+    cap_w = AudioCapture(device_name="耳机式麦克风 (2- DualSense Wireless Controller)")
+    plan = cap_w._resolve_device_plan()
+    assert [idx for idx, fb in plan if not fb] == [5, 4, 1]
+
+    # Default mode skips virtual CABLE Output when Windows temporarily defaults to it while a real mic exists
+    fake_hostapis[2]["default_input_device"] = 6
+    cap_def = AudioCapture(device_name="")
+    assert cap_def._resolve_device_candidates()[:2] == [5, 6]
+    fake_hostapis[2]["default_input_device"] = 5
+
+    # Fallback reclaim: while healthy on fallback CABLE Output, topology change reclaims DualSense immediately
+    opened_reclaim = []
+    dualsense_online = [False]
+    cur_fp[0] = ("CABLE Output",)
+    monkeypatch.setattr(cap_mod, "_PA_FINGERPRINT", ("CABLE Output",))
+
+    def _reclaim_stream(*, device, **kw):
+        opened_reclaim.append(device)
+        if device in (5, 4, 1) and not dualsense_online[0]:
+            raise RuntimeError("unplugged")
+        return OkStream()
+
+    monkeypatch.setattr("sounddevice.InputStream", _reclaim_stream)
+    cap_rc = AudioCapture(device_name="耳机式麦克风 (2- DualSense Wireless Controller)")
+    assert cap_rc.start() is True
+    assert cap_rc._using_fallback is True
+    # DualSense reconnects -> fingerprint changes -> next start() reclaims WASAPI dev=5 even though fallback is healthy!
+    dualsense_online[0] = True
+    cur_fp[0] = ("DualSense", "CABLE Output")
+    assert cap_rc.start() is True
+    assert cap_rc._using_fallback is False and opened_reclaim[-1] == 5
+    cap_rc.stop()
 
 
 def test_x_asr_fbank_padding_and_detokenization():

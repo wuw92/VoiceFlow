@@ -12,11 +12,8 @@ from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 import webbrowser
 
-from voiceflow.audio.capture import AudioCapture
 from voiceflow.input.hotkey_spec import export_browser_hotkey_tables, parse_hotkey
 from voiceflow.logging_setup import logger
-from voiceflow.platform.win32 import set_clipboard_text
-from voiceflow.polish.providers import OpenAICompatProvider
 
 _ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
 
@@ -157,7 +154,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
       <div class="row-item col">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
           <div class="title">麦克风</div>
-          <select id="in_device" aria-label="麦克风" onchange="patchDevice()"></select>
+          <select id="in_device" aria-label="麦克风" onchange="patchField('input','audio_device',this.value)"></select>
         </div>
         <div class="meter-wrap">
           <span class="desc" style="margin:0;white-space:nowrap">输入音量</span>
@@ -189,23 +186,23 @@ _HTML_PAGE = r"""<!DOCTYPE html>
       <div class="sub-panel" id="polishDrawer" style="display:none">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
           <span class="title" style="font-size:13px">启用文本润色</span>
-          <label class="switch"><input type="checkbox" id="pol_enabled" onchange="patchPolishEnabled()" /><span class="slider"></span></label>
+          <label class="switch"><input type="checkbox" id="pol_enabled" onchange="patchField('polish','enabled',this.checked,true)" /><span class="slider"></span></label>
         </div>
         <div class="desc" style="margin-bottom:10px">润色时，听写文本和常用词会发送到所选服务（兼容 OpenAI 接口）。</div>
         <div class="grid">
-          <label class="fld">服务地址 <input type="text" id="pol_url" placeholder="https://api.openai.com/v1" onchange="patchPolishField()" /></label>
-          <label class="fld">模型名称 <input type="text" id="pol_model" placeholder="gpt-4o-mini" onchange="patchPolishField()" /></label>
+          <label class="fld">服务地址 <input type="text" id="pol_url" placeholder="https://api.openai.com/v1" onchange="patchPolish()" /></label>
+          <label class="fld">模型名称 <input type="text" id="pol_model" placeholder="gpt-4o-mini" onchange="patchPolish()" /></label>
           <label class="fld">密钥
             <div style="display:flex;gap:6px">
               <input type="password" id="pol_key" placeholder="可选" style="flex:1" onchange="patchPolishKey()" />
-              <button class="btn" id="btnClearKey" style="display:none" onclick="clearPolishKey()">删除</button>
+              <button class="btn" id="btnClearKey" style="display:none" onclick="patchField('polish','api_key','')">删除</button>
             </div>
           </label>
-          <label class="fld">等待时间（秒） <input type="number" id="pol_timeout" step="0.5" min="1" max="15" onchange="patchPolishField()" /></label>
+          <label class="fld">等待时间（秒） <input type="number" id="pol_timeout" step="0.5" min="1" max="15" onchange="patchPolish()" /></label>
         </div>
         <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;flex-wrap:wrap;gap:8px">
           <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);cursor:pointer">
-            <input type="checkbox" id="pol_ctx" onchange="patchPolishField()" /> 发送当前窗口与光标周围文本以辅助纠错
+            <input type="checkbox" id="pol_ctx" onchange="patchPolish()" /> 发送当前窗口与光标周围文本以辅助纠错
           </label>
           <div class="actions">
             <span class="desc" id="testRes" style="margin:0"></span>
@@ -219,7 +216,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
     <div class="card">
       <div class="row-item">
         <div class="title">登录 Windows 时启动</div>
-        <label class="switch"><input type="checkbox" id="ui_autostart" onchange="patchAutostart()" /><span class="slider"></span></label>
+        <label class="switch"><input type="checkbox" id="ui_autostart" onchange="patchField('ui','autostart',this.checked)" /><span class="slider"></span></label>
       </div>
       <div class="row-item">
         <div>
@@ -228,7 +225,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         </div>
         <div class="actions">
           <button class="btn ghost danger" id="btnClearEval" onclick="clearEval()">删除所有录音</button>
-          <label class="switch"><input type="checkbox" id="st_eval_enabled" onchange="patchEvalEnabled()" /><span class="slider"></span></label>
+          <label class="switch"><input type="checkbox" id="st_eval_enabled" onchange="patchField('storage','eval_ring_enabled',this.checked)" /><span class="slider"></span></label>
         </div>
       </div>
     </div>
@@ -625,12 +622,12 @@ async function sendPatch(patch) {
   }
 }
 
-async function applyHotkey(key) {
-  const ok = await sendPatch({ input: { key } });
-  if (ok) toast("快捷键已更新");
+function patchField(section, field, value, clearTest = false) {
+  if (clearTest) document.getElementById("testRes").textContent = "";
+  return sendPatch({ [section]: { [field]: value } });
 }
-function patchDevice() {
-  sendPatch({ input: { audio_device: document.getElementById("in_device").value } });
+async function applyHotkey(key) {
+  if (await patchField("input", "key", key)) toast("快捷键已更新");
 }
 let MIC_TESTING = false;
 function updateMicTestBtn(active) {
@@ -647,17 +644,7 @@ async function toggleMicTest() {
     toast(e.message || "无法打开麦克风");
   }
 }
-function patchAutostart() {
-  sendPatch({ ui: { autostart: document.getElementById("ui_autostart").checked } });
-}
-function patchEvalEnabled() {
-  sendPatch({ storage: { eval_ring_enabled: document.getElementById("st_eval_enabled").checked } });
-}
-function patchPolishEnabled() {
-  document.getElementById("testRes").textContent = "";
-  sendPatch({ polish: { enabled: document.getElementById("pol_enabled").checked } });
-}
-function patchPolishField() {
+function patchPolish() {
   document.getElementById("testRes").textContent = "";
   sendPatch({
     polish: {
@@ -672,10 +659,7 @@ function patchPolishKey() {
   const k = document.getElementById("pol_key").value.trim();
   if (!k) return;
   document.getElementById("pol_key").value = "";
-  sendPatch({ polish: { api_key: k } });
-}
-function clearPolishKey() {
-  sendPatch({ polish: { api_key: "" } });
+  patchField("polish", "api_key", k);
 }
 
 async function selectModel(id) {
@@ -803,19 +787,12 @@ class SettingsWebServer:
         cfg_dict["polish"]["api_key"] = ""
         return cfg_dict, has_key
 
-    def _polish_status(self) -> Dict[str, Any]:
-        prov = self._ctl.active_provider
-        return prov.status() if prov is not None else {"degraded": False, "error": ""}
-
     def _hotkey_meta(self, raw_key: str) -> Dict[str, Any]:
         try:
             spec = parse_hotkey(raw_key)
             return {"hotkey_label": spec.label, "hotkey_bare_alt": spec.is_bare_alt}
         except ValueError:
             return {"hotkey_label": str(raw_key or ""), "hotkey_bare_alt": False}
-
-    def _hotword_items(self) -> list[Dict[str, Any]]:
-        return [{"text": w} for w in self._ctl.lexicon.list_hotwords()]
 
     def _build_state(self) -> Dict[str, Any]:
         cfg_dict, has_key = self._masked_config_dict()
@@ -824,13 +801,78 @@ class SettingsWebServer:
             "config": cfg_dict,
             **self._hotkey_meta(cfg_dict["input"]["key"]),
             "api_key_configured": has_key,
-            "polish_status": self._polish_status(),
-            "audio_devices": AudioCapture.list_input_devices(),
+            "polish_status": self._ctl.polish_status(),
+            "audio_devices": self._ctl.list_audio_devices(),
             "models": self._ctl.list_model_rows(),
-            "history": self._ctl.history.list_items(),
-            "hotword_items": self._hotword_items(),
-            "eval_stats": self._ctl.eval_ring.stats(),
+            "history": self._ctl.list_history_items(),
+            "hotword_items": self._ctl.list_hotword_items(),
+            "eval_stats": self._ctl.eval_stats(),
         }
+
+    def _handle_post_settings(self, body: Dict[str, Any]) -> tuple[int, Dict[str, Any]]:
+        asr_patch = body.get("asr")
+        if isinstance(asr_patch, dict) and "engine" in asr_patch:
+            req_eng = str(asr_patch["engine"]).lower()
+            if not self._ctl.can_select_asr_engine(req_eng):
+                return 400, {"ok": False, "error": f"Model not installed: {req_eng}"}
+        inp = body.get("input")
+        if isinstance(inp, dict) and "key" in inp:
+            spec = parse_hotkey(str(inp["key"]))
+            body = {**body, "input": {**inp, "key": spec.canonical}}
+        self._ctl.patch_config(body)
+        cfg_dict, has_key = self._masked_config_dict()
+        return 200, {
+            "ok": True,
+            "config": cfg_dict,
+            **self._hotkey_meta(cfg_dict["input"]["key"]),
+            "api_key_configured": has_key,
+            "polish_status": self._ctl.polish_status(),
+        }
+
+    def _handle_post_polish_test(self, body: Dict[str, Any]) -> tuple[int, Dict[str, Any]]:
+        ok, msg = self._ctl.test_polish_connection(
+            api_url=str(body.get("api_url", "")),
+            model=str(body.get("model", "")),
+            api_key=str(body.get("api_key", "")),
+            timeout_sec=body.get("timeout_sec"),
+        )
+        return 200, {"ok": True, "connected": ok, "message": msg}
+
+    def _dispatch_get(self, route: str) -> Optional[Dict[str, Any]]:
+        ctl = self._ctl
+        if route == "/api/state":
+            return self._build_state()
+        if route == "/api/models":
+            return {"ok": True, "models": ctl.list_model_rows()}
+        if route == "/api/history":
+            return {"ok": True, "history": ctl.list_history_items()}
+        if route == "/api/audio/level":
+            return {
+                "ok": True,
+                "level": round(ctl.get_audio_level(), 3),
+                "mic_active": bool(ctl.is_mic_active()),
+                "history_ver": ctl.history_version(),
+            }
+        return None
+
+    def _dispatch_post(self, route: str, body: Dict[str, Any]) -> Optional[tuple[int, Dict[str, Any]]]:
+        ctl = self._ctl
+        routes = {
+            "/api/settings": lambda b: self._handle_post_settings(b),
+            "/api/hotkey/capture": lambda b: (200, {"ok": True}) if ctl.set_hotkey_capture_mode(bool(b.get("active", False))) is None else (200, {"ok": True}),
+            "/api/audio/test": lambda b: (200, {"ok": True, "active": ctl.set_mic_test(bool(b.get("active", True)))}),
+            "/api/models/select": lambda b: (200, {"ok": True, **ctl.select_or_install_model(str(b.get("id", ""))), "models": ctl.list_model_rows()}),
+            "/api/models/delete": lambda b: (lambda ok: (200 if ok else 400, {"ok": ok, "models": ctl.list_model_rows()}))(ctl.delete_inactive_model(str(b.get("id", "")))),
+            "/api/polish/test": lambda b: self._handle_post_polish_test(b),
+            "/api/hotwords/add": lambda b: (200, {"ok": True, "hotword_items": ctl.add_hotword(str(b.get("term", "")))}),
+            "/api/hotwords": lambda b: (200, {"ok": True, "hotword_items": ctl.replace_hotwords(list(b.get("hotwords") or []))}),
+            "/api/history/correct": lambda b: (200, {"ok": True, **ctl.correct_history_term(str(b.get("take_id", "")), str(b.get("wrong", "")), str(b.get("right", "")))}),
+            "/api/history/clear": lambda b: (200, {"ok": True}) if ctl.clear_history() is None else (200, {"ok": True}),
+            "/api/eval/clear": lambda b: (200, {"ok": True, "eval_stats": ctl.clear_eval_ring()}),
+            "/api/copy": lambda b: (200, {"ok": ctl.copy_text(str(b.get("text", "")))}),
+        }
+        fn = routes.get(route)
+        return fn(body) if fn is not None else None
 
     def start(self) -> str:
         with self._lock:
@@ -896,22 +938,9 @@ class SettingsWebServer:
                     if not self._auth_ok():
                         self._send_json(403, {"ok": False, "error": "Invalid session token"})
                         return
-                    if route == "/api/state":
-                        self._send_json(200, parent._build_state())
-                        return
-                    if route == "/api/models":
-                        self._send_json(200, {"ok": True, "models": parent._ctl.list_model_rows()})
-                        return
-                    if route == "/api/history":
-                        self._send_json(200, {"ok": True, "history": parent._ctl.history.list_items()})
-                        return
-                    if route == "/api/audio/level":
-                        self._send_json(200, {
-                            "ok": True,
-                            "level": round(parent._ctl.get_audio_level(), 3),
-                            "mic_active": bool(parent._ctl.is_mic_active()),
-                            "history_ver": parent._ctl.history.version,
-                        })
+                    payload = parent._dispatch_get(route)
+                    if payload is not None:
+                        self._send_json(200, payload)
                         return
                     self.send_error(404)
 
@@ -925,83 +954,12 @@ class SettingsWebServer:
                         if not isinstance(body, dict):
                             self._send_json(400, {"ok": False, "error": "Expected JSON object"})
                             return
-                        if route == "/api/settings":
-                            asr_patch = body.get("asr")
-                            if isinstance(asr_patch, dict) and "engine" in asr_patch:
-                                req_eng = str(asr_patch["engine"]).lower()
-                                if req_eng != parent._ctl.config.asr.engine and not parent._ctl.model_manager.asr_assets_ready(req_eng):
-                                    self._send_json(400, {"ok": False, "error": f"Model not installed: {req_eng}"})
-                                    return
-                            inp = body.get("input")
-                            if isinstance(inp, dict) and "key" in inp:
-                                spec = parse_hotkey(str(inp["key"]))
-                                body = {**body, "input": {**inp, "key": spec.canonical}}
-                            parent._ctl.patch_config(body)
-                            cfg_dict, has_key = parent._masked_config_dict()
-                            self._send_json(200, {
-                                "ok": True,
-                                "config": cfg_dict,
-                                **parent._hotkey_meta(cfg_dict["input"]["key"]),
-                                "api_key_configured": has_key,
-                                "polish_status": parent._polish_status(),
-                            })
-                        elif route == "/api/hotkey/capture":
-                            parent._ctl.set_hotkey_capture_mode(bool(body.get("active", False)))
-                            self._send_json(200, {"ok": True})
-                        elif route == "/api/audio/test":
-                            want = bool(body.get("active", True))
-                            active = parent._ctl.set_mic_test(want)
-                            self._send_json(200, {"ok": True, "active": active})
-                        elif route == "/api/models/select":
-                            mid = str(body.get("id", ""))
-                            res = parent._ctl.select_or_install_model(mid)
-                            self._send_json(200, {"ok": True, **res, "models": parent._ctl.list_model_rows()})
-                        elif route == "/api/models/delete":
-                            mid = str(body.get("id", ""))
-                            ok = parent._ctl.delete_inactive_model(mid)
-                            self._send_json(200 if ok else 400, {"ok": ok, "models": parent._ctl.list_model_rows()})
-                        elif route == "/api/polish/test":
-                            saved_url = parent._ctl.config.polish.api_url
-                            req_url = str(body.get("api_url", "")).strip()
-                            url = req_url or saved_url
-                            model = str(body.get("model", "")).strip() or parent._ctl.config.polish.model
-                            req_key = str(body.get("api_key", "")).strip()
-                            # Never leak saved API key to a different host when testing an unsaved endpoint
-                            same_host = (not req_url) or (
-                                (urlparse(req_url).hostname or "").lower() == (urlparse(saved_url).hostname or "").lower()
-                            )
-                            key = req_key or (parent._ctl.config.polish.api_key if same_host else "")
-                            timeout = float(body.get("timeout_sec", parent._ctl.config.polish.timeout_sec) or 2.5)
-                            prov = OpenAICompatProvider(model=model, api_url=url, api_key=key, timeout_sec=timeout)
-                            try:
-                                ok, msg = prov.test_connection()
-                            finally:
-                                prov.close()
-                            self._send_json(200, {"ok": True, "connected": ok, "message": msg})
-                        elif route == "/api/hotwords/add":
-                            parent._ctl.lexicon.add_hotword(str(body.get("term", "")))
-                            self._send_json(200, {"ok": True, "hotword_items": parent._hotword_items()})
-                        elif route == "/api/hotwords":
-                            parent._ctl.lexicon.save_hotwords(list(body.get("hotwords") or []))
-                            self._send_json(200, {"ok": True, "hotword_items": parent._hotword_items()})
-                        elif route == "/api/history/correct":
-                            res = parent._ctl.correct_history_term(
-                                str(body.get("take_id", "")),
-                                str(body.get("wrong", "")),
-                                str(body.get("right", "")),
-                            )
-                            self._send_json(200, {"ok": True, **res})
-                        elif route == "/api/history/clear":
-                            parent._ctl.history.clear()
-                            self._send_json(200, {"ok": True})
-                        elif route == "/api/eval/clear":
-                            parent._ctl.eval_ring.clear()
-                            self._send_json(200, {"ok": True, "eval_stats": parent._ctl.eval_ring.stats()})
-                        elif route == "/api/copy":
-                            ok = set_clipboard_text(str(body.get("text", "")))
-                            self._send_json(200, {"ok": ok})
-                        else:
+                        res = parent._dispatch_post(route, body)
+                        if res is None:
                             self.send_error(404)
+                            return
+                        code, payload = res
+                        self._send_json(code, payload)
                     except Exception as e:
                         self._send_json(400, {"ok": False, "error": str(e)})
 

@@ -22,11 +22,107 @@ _PA_LOCK = threading.Lock()
 _PA_FINGERPRINT: Optional[Tuple[str, ...]] = None
 _ACTIVE_STREAMS = 0
 
+_MAPPER_DEVICE_PREFIXES = (
+    "microsoft sound mapper",
+    "microsoft 声音映射器",
+    "primary sound capture driver",
+    "主声音捕获驱动程序",
+)
+_VIRTUAL_LOOPBACK_KEYWORDS = (
+    "cable output",
+    "vb-audio",
+    "stereo mix",
+    "立体声混音",
+    "steam streaming",
+    "virtual audio",
+)
+
 
 def _is_bluetooth_hfp_device(name: str) -> bool:
     """Bluetooth Hands-Free Profile degrades stereo A2DP playback while open, so always release promptly."""
     low = (name or "").lower()
     return "hands-free" in low or "hfp" in low
+
+
+def _is_mapper_pseudo_device(name: str) -> bool:
+    low = (name or "").strip().lower()
+    return not low or low == "input ()" or low.startswith(_MAPPER_DEVICE_PREFIXES)
+
+
+def _is_virtual_loopback_device(name: str) -> bool:
+    low = (name or "").lower()
+    return any(k in low for k in _VIRTUAL_LOOPBACK_KEYWORDS)
+
+
+def _hostapi_priority(hostapi_name: str) -> int:
+    low = (hostapi_name or "").lower()
+    if "wasapi" in low:
+        return 0
+    if "directsound" in low:
+        return 1
+    if low == "mme":
+        return 2
+    if "wdm-ks" in low:
+        return 4
+    return 3
+
+
+def _device_name_matches(needle: str, candidate_name: str) -> bool:
+    """Match configured device name against PortAudio names (including MME 31-char truncated names)."""
+    a = (needle or "").strip().lower()
+    b = (candidate_name or "").strip().lower()
+    if not a or not b:
+        return False
+    if a == b or a in b:
+        return True
+    # Backward compatibility: MME truncates names at 31 chars (e.g. '...Wireless C' vs '...Wireless Controller)')
+    if len(b) >= 20 and a.startswith(b):
+        return True
+    return False
+
+
+def _query_hostapi_table() -> list[dict]:
+    try:
+        raw = sd.query_hostapis()
+        return list(raw) if isinstance(raw, (list, tuple)) else []
+    except Exception:
+        return []
+
+
+def _query_audio_topology() -> tuple[list[dict], list[dict], list[tuple[int, dict]], list[tuple[int, dict]], Optional[int]]:
+    """
+    Query PortAudio once and return:
+    (all_devs, hostapis, valid_inputs, best_api_inputs, best_api_default_idx).
+    """
+    raw_devs = sd.query_devices()
+    if isinstance(raw_devs, dict):
+        return [], [], [], [], None
+    all_devs = [d for d in raw_devs if isinstance(d, dict)]
+    hostapis = _query_hostapi_table()
+    valid_inputs = [
+        (idx, dev) for idx, dev in enumerate(all_devs)
+        if int(dev.get("max_input_channels", 0)) > 0
+        and not _is_mapper_pseudo_device(str(dev.get("name", "")))
+    ]
+    if not valid_inputs:
+        return all_devs, hostapis, [], [], None
+
+    by_api: dict[int, list[tuple[int, dict]]] = {}
+    for idx, dev in valid_inputs:
+        by_api.setdefault(int(dev.get("hostapi", 0)), []).append((idx, dev))
+
+    def _api_key(ha_idx: int) -> tuple[int, int]:
+        ha_name = str(hostapis[ha_idx].get("name", "")) if 0 <= ha_idx < len(hostapis) else ""
+        return (_hostapi_priority(ha_name), ha_idx)
+
+    best_ha = min(by_api.keys(), key=_api_key)
+    def_idx: Optional[int] = None
+    if 0 <= best_ha < len(hostapis):
+        cand = int(hostapis[best_ha].get("default_input_device", -1))
+        if 0 <= cand < len(all_devs) and int(all_devs[cand].get("max_input_channels", 0)) > 0:
+            if not _is_mapper_pseudo_device(str(all_devs[cand].get("name", ""))):
+                def_idx = cand
+    return all_devs, hostapis, valid_inputs, by_api[best_ha], def_idx
 
 
 class _WAVEINCAPSW(ctypes.Structure):
@@ -70,6 +166,13 @@ def _refresh_portaudio() -> None:
     if callable(term) and callable(init):
         term()
         init()
+
+
+def _has_topology_changed() -> bool:
+    """Fast (<0.5ms) read-only check for whether Windows WaveIn device order/presence changed."""
+    fp = _audio_input_fingerprint()
+    with _PA_LOCK:
+        return fp is not None and _PA_FINGERPRINT is not None and fp != _PA_FINGERPRINT
 
 
 def _sync_portaudio_devices(*, force: bool = False) -> bool:
@@ -162,6 +265,7 @@ class AudioCapture:
 
         self._stream: Optional[sd.InputStream] = None
         self._resolved_device_name: str = ""
+        self._using_fallback: bool = False
         self._sample_rate: int = 16000
         self._active_ch: int = 0
         self._fir = Downsample3xFIR()
@@ -197,25 +301,31 @@ class AudioCapture:
 
     @staticmethod
     def list_input_devices() -> list[dict]:
-        """List deduplicated microphone input devices for Settings UI (auto-syncs hot-plugged devices when idle)."""
+        """List clean, single-HostAPI microphone input devices for Settings UI (prefers WASAPI)."""
         try:
             _sync_portaudio_devices(force=False)
         except Exception:
             pass
+        try:
+            _, _, _, best_inputs, default_in = _query_audio_topology()
+        except Exception:
+            return []
+        if not best_inputs:
+            return []
+        if default_in is None:
+            try:
+                default_in = int(sd.default.device[0])
+            except Exception:
+                default_in = -1
         seen: set[str] = set()
         out: list[dict] = []
-        try:
-            default_in = int(sd.default.device[0])
-            for idx, dev in enumerate(sd.query_devices()):
-                if int(dev.get("max_input_channels", 0)) <= 0:
-                    continue
-                name = str(dev.get("name", "")).strip()
-                if not name or name.lower() in seen:
-                    continue
-                seen.add(name.lower())
-                out.append({"name": name, "is_default": idx == default_in})
-        except Exception:
-            pass
+        for idx, dev in best_inputs:
+            name = str(dev.get("name", "")).strip()
+            key = name.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"name": name, "is_default": idx == default_in})
         return out
 
     @property
@@ -251,18 +361,68 @@ class AudioCapture:
             return max(self._idle_release_sec, 900.0)
         return self._idle_release_sec
 
-    def _resolve_device_candidates(self) -> list[Optional[int]]:
-        """Resolve configured device name, always falling back to system default (None) if unplugged."""
-        if not self._device_name:
-            return [None]
-        needle = self._device_name.lower()
+    def _resolve_device_plan(self) -> list[tuple[Optional[int], bool]]:
+        """
+        Return ranked [(device_idx, is_fallback), ...] preferring WASAPI -> DirectSound -> MME.
+        - Configured device: tries all matching HostAPI entries first, then non-virtual fallback, then None.
+        - System default (''): prefers preferred-HostAPI default (skipping virtual loopback if a real mic exists), then None.
+        """
         try:
-            for idx, dev in enumerate(sd.query_devices()):
-                if dev.get("max_input_channels", 0) > 0 and needle in str(dev.get("name", "")).lower():
-                    return [idx, None]
+            all_devs, hostapis, valid_inputs, best_inputs, preferred_default = _query_audio_topology()
         except Exception as e:
             logger.warning(f"[AudioCapture] device lookup failed: {e}")
-        return [None]
+            return [(None, bool(self._device_name))]
+
+        if not valid_inputs:
+            return [(None, bool(self._device_name))]
+
+        preferred_real_mic = next(
+            (idx for idx, d in best_inputs if not _is_virtual_loopback_device(str(d.get("name", "")))),
+            None,
+        )
+
+        def _ha_rank(dev: dict) -> int:
+            ha = int(dev.get("hostapi", 0))
+            ha_name = str(hostapis[ha].get("name", "")) if 0 <= ha < len(hostapis) else ""
+            return _hostapi_priority(ha_name)
+
+        plan: list[tuple[Optional[int], bool]] = []
+        seen: set[Optional[int]] = set()
+
+        def _add(idx: Optional[int], is_fb: bool) -> None:
+            if idx not in seen:
+                seen.add(idx)
+                plan.append((idx, is_fb))
+
+        if self._device_name:
+            needle_low = self._device_name.strip().lower()
+            matches = sorted(
+                ((idx, d) for idx, d in valid_inputs if _device_name_matches(self._device_name, str(d.get("name", "")))),
+                key=lambda item: (
+                    _ha_rank(item[1]),
+                    0 if str(item[1].get("name", "")).strip().lower() == needle_low else 1,
+                    item[0],
+                ),
+            )
+            for idx, _ in matches:
+                _add(idx, False)
+            if preferred_default is not None and not _is_virtual_loopback_device(str(all_devs[preferred_default].get("name", ""))):
+                _add(preferred_default, True)
+            elif preferred_real_mic is not None:
+                _add(preferred_real_mic, True)
+            _add(None, True)
+            return plan
+
+        if preferred_default is not None:
+            if _is_virtual_loopback_device(str(all_devs[preferred_default].get("name", ""))) and preferred_real_mic is not None:
+                _add(preferred_real_mic, False)
+            _add(preferred_default, False)
+        _add(None, False)
+        return plan
+
+    def _resolve_device_candidates(self) -> list[Optional[int]]:
+        """Resolve configured device name, always falling back to system default (None) if unplugged."""
+        return [idx for idx, _ in self._resolve_device_plan()]
 
     def _resolve_device(self) -> Optional[int]:
         return self._resolve_device_candidates()[0]
@@ -291,7 +451,7 @@ class AudioCapture:
         self._mark_stream_active(False)
         logger.warning("[AudioCapture] Input stream finished unexpectedly (device disconnected?)")
 
-    def _try_open_device(self, dev_idx: Optional[int]) -> bool:
+    def _try_open_device(self, dev_idx: Optional[int], *, is_fallback: bool = False) -> bool:
         dev_info: dict = {}
         try:
             queried = sd.query_devices(dev_idx, kind="input")
@@ -301,9 +461,12 @@ class AudioCapture:
             pass
         max_ch = int(dev_info.get("max_input_channels", 1) or 1)
         ch_candidates = (2, 1) if max_ch >= 2 else (1,)
+        default_sr = int(round(float(dev_info.get("default_samplerate", 0) or 0)))
+        # Try native 48kHz first on 48kHz WASAPI endpoints to avoid a wasted -9997 16kHz probe
+        rate_candidates = (48000, 16000) if default_sr == 48000 else (16000, 48000)
 
         for ch in ch_candidates:
-            for rate in (16000, 48000):
+            for rate in rate_candidates:
                 stream: Optional[sd.InputStream] = None
                 try:
                     blocksize = int(rate * 0.05)  # 50ms frame
@@ -323,11 +486,13 @@ class AudioCapture:
                     stream.start()
                     self._stream = stream
                     self._resolved_device_name = str(dev_info.get("name", ""))
+                    self._using_fallback = is_fallback
                     self._sample_rate = rate
                     self._running = True
                     self._mark_stream_active(True)
+                    fb_tag = " [fallback]" if is_fallback else ""
                     logger.info(
-                        f"[AudioCapture] Resident stream started: device='{dev_info.get('name', 'default')}', "
+                        f"[AudioCapture] Resident stream started{fb_tag}: device='{dev_info.get('name', 'default')}', "
                         f"rate={rate}Hz, ch={ch}, block={blocksize}, preroll={self._preroll_ms}ms"
                     )
                     return True
@@ -342,7 +507,17 @@ class AudioCapture:
 
     def start(self) -> bool:
         if self.is_healthy():
-            return True
+            # When idle between takes, re-open immediately if audio topology changed (e.g. default mic
+            # switched or a previously unplugged configured mic reconnected while running on fallback).
+            with self._lock:
+                idle_between_takes = self._active_q is None
+            if idle_between_takes and (
+                _has_topology_changed()
+                or (self._using_fallback and (time.monotonic() - self._started_at) >= 3.0)
+            ):
+                logger.info("[AudioCapture] Re-resolving microphone (topology changed or reclaiming from fallback)")
+            else:
+                return True
         self.stop()
 
         # Detect live hot-plug / default-device switches before opening (<0.5ms fast-path when unchanged).
@@ -353,8 +528,8 @@ class AudioCapture:
             logger.debug(f"[AudioCapture] Topology sync skipped: {e}")
 
         for attempt in range(2):
-            for dev_idx in self._resolve_device_candidates():
-                if self._try_open_device(dev_idx):
+            for dev_idx, is_fb in self._resolve_device_plan():
+                if self._try_open_device(dev_idx, is_fallback=is_fb):
                     return True
             if attempt == 0:
                 try:
@@ -402,6 +577,7 @@ class AudioCapture:
         with self._lock:
             self._cancel_idle_timer_locked()
             self._running = False
+            self._using_fallback = False
             self._started_at = 0.0
             self._last_callback_at = 0.0
             self._current_level = 0.0

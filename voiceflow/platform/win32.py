@@ -38,6 +38,7 @@ _ERROR_ACCESS_DENIED = 5
 _VK_CONTROL = 0xA2  # Explicit VK_LCONTROL for deterministic Chromium/WebView2/IME shortcut handling
 _VK_V = 0x56
 _VK_MENU_MASK = 0xE8
+VOICEFLOW_SYNTHETIC_EXTRA_INFO = 0x56464C57  # 'VFLW' tag so HotkeyManager ignores only our own SendInput/keybd_event
 _KEYEVENTF_EXTENDEDKEY = 0x0001
 _KEYEVENTF_KEYUP = 0x0002
 _HWND_MESSAGE = wintypes.HWND(-3)
@@ -621,6 +622,7 @@ def _send_key_events(spec: List[Tuple[int, int]]) -> bool:
         except Exception:
             events[i].union.ki.wScan = 0
         events[i].union.ki.dwFlags = flags | ext_flag
+        events[i].union.ki.dwExtraInfo = VOICEFLOW_SYNTHETIC_EXTRA_INFO
     return int(_U32.SendInput(n, events, ctypes.sizeof(_INPUT))) == n
 
 

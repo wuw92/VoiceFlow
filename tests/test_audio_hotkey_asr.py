@@ -801,7 +801,8 @@ def test_back_to_back_injected_keyup_rdp_keepalive_and_vad_silence_trim(monkeypa
     from voiceflow.input.hotkey import HotkeyManager
     import voiceflow.platform.win32 as win32_mod
 
-    # 1) Synthetic LLKHF_INJECTED (0x10) KEYUP from Take 1's Ctrl+V MUST NOT stop Take 2 held on AltGr
+    # 1) VoiceFlow's OWN synthetic LLKHF_INJECTED KEYUP (tagged with VOICEFLOW_SYNTHETIC_EXTRA_INFO) MUST NOT stop Take 2,
+    #    while external remappers (VibeController/AHK/PowerToys with dwExtraInfo=0/None) MUST still trigger hotkeys!
     events = []
     ev_start = threading.Event()
     ev_stop = threading.Event()
@@ -815,14 +816,44 @@ def test_back_to_back_injected_keyup_rdp_keepalive_and_vad_silence_trim(monkeypa
     )
     hk._kb_listener = SimpleNamespace(suppress_event=lambda: None, stop=lambda: None)
     try:
-        hk._kb_event_filter(0x0104, SimpleNamespace(vkCode=0xA5, flags=0))  # Physical AltGr down
+        hk._kb_event_filter(0x0104, SimpleNamespace(vkCode=0xA5, flags=0, dwExtraInfo=None))  # Physical AltGr down
         assert ev_start.wait(timeout=2.0)
-        hk._kb_event_filter(0x0105, SimpleNamespace(vkCode=0xA5, flags=0x10))  # Injected KEYUP from SendInput
+        hk._kb_event_filter(
+            0x0105,
+            SimpleNamespace(vkCode=0xA5, flags=0x10, dwExtraInfo=win32_mod.VOICEFLOW_SYNTHETIC_EXTRA_INFO),
+        )  # VoiceFlow's own injected KEYUP from SendInput
         assert not ev_stop.wait(timeout=0.12)
         assert events == ["start"]
-        hk._kb_event_filter(0x0105, SimpleNamespace(vkCode=0xA5, flags=0))  # Real physical release
+        hk._kb_event_filter(0x0105, SimpleNamespace(vkCode=0xA5, flags=0, dwExtraInfo=None))  # Real physical release
         assert ev_stop.wait(timeout=2.0)
         assert events == ["start", "stop"]
+
+        # 1a) External SendInput hotkey (e.g. VibeController sending Ctrl+F5 with flags=0x10, dwExtraInfo=None) MUST work!
+        ext_evs = []
+        ev_ext_s = threading.Event()
+        ev_ext_e = threading.Event()
+        hk_ext = HotkeyManager(
+            InputConfig(key="ctrl+f5", mode="auto", suppress=True),
+            on_start=lambda: (ext_evs.append("start"), ev_ext_s.set()),
+            on_stop=lambda: (ext_evs.append("stop"), ev_ext_e.set()),
+            on_cancel=lambda: None,
+            on_esc_interrupt=lambda: None,
+            is_busy_for_esc=lambda: False,
+        )
+        hk_ext._kb_listener = SimpleNamespace(suppress_event=lambda: None, stop=lambda: None)
+        try:
+            hk_ext._kb_event_filter(0x0100, SimpleNamespace(vkCode=0xA2, flags=0x10, dwExtraInfo=None))
+            hk_ext._kb_event_filter(0x0100, SimpleNamespace(vkCode=0x74, flags=0x10, dwExtraInfo=None))
+            assert ev_ext_s.wait(timeout=2.0)
+            hk_ext._kb_event_filter(0x0101, SimpleNamespace(vkCode=0x74, flags=0x10, dwExtraInfo=None))
+            hk_ext._kb_event_filter(0x0101, SimpleNamespace(vkCode=0xA2, flags=0x10, dwExtraInfo=None))
+            # Second tap stops toggle-locked recording
+            hk_ext._kb_event_filter(0x0100, SimpleNamespace(vkCode=0xA2, flags=0x10, dwExtraInfo=0))
+            hk_ext._kb_event_filter(0x0100, SimpleNamespace(vkCode=0x74, flags=0x10, dwExtraInfo=0))
+            assert ev_ext_e.wait(timeout=2.0)
+            assert ext_evs == ["start", "stop"]
+        finally:
+            hk_ext.stop()
 
         # 1b) Lost WM_KEYUP (Win+L / UAC / RDP disconnect): fresh KEYDOWN after >1.5s gap heals latch & starts cleanly
         events.clear()

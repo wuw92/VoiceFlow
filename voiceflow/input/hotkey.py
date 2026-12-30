@@ -18,6 +18,7 @@ from voiceflow.input.hotkey_spec import (
     parse_hotkey,
 )
 from voiceflow.logging_setup import logger
+from voiceflow.platform.win32 import VOICEFLOW_SYNTHETIC_EXTRA_INFO
 
 _VK_MENU_MASK = 0xE8
 _KEYEVENTF_KEYUP = 0x0002
@@ -35,6 +36,13 @@ _WM_XBUTTONDOWN = 0x020B
 _WM_XBUTTONUP = 0x020C
 
 
+def _is_own_injected_event(data, injected_flag: int) -> bool:
+    """Return True only for synthetic events injected by VoiceFlow itself (preserving VibeController/AHK/PowerToys)."""
+    if not (int(getattr(data, "flags", 0)) & injected_flag):
+        return False
+    return int(getattr(data, "dwExtraInfo", 0) or 0) == VOICEFLOW_SYNTHETIC_EXTRA_INFO
+
+
 def _win32_is_vk_down(vk: int) -> bool:
     try:
         return bool(ctypes.windll.user32.GetAsyncKeyState(int(vk)) & 0x8000)
@@ -46,8 +54,8 @@ def send_alt_menu_mask() -> None:
     """Send an unassigned vkE8 tap while Alt/Win is held to prevent Windows menu bar / Start Menu activation."""
     try:
         user32 = ctypes.windll.user32
-        user32.keybd_event(_VK_MENU_MASK, 0, 0, 0)
-        user32.keybd_event(_VK_MENU_MASK, 0, _KEYEVENTF_KEYUP, 0)
+        user32.keybd_event(_VK_MENU_MASK, 0, 0, VOICEFLOW_SYNTHETIC_EXTRA_INFO)
+        user32.keybd_event(_VK_MENU_MASK, 0, _KEYEVENTF_KEYUP, VOICEFLOW_SYNTHETIC_EXTRA_INFO)
     except Exception:
         pass
 
@@ -341,9 +349,10 @@ class HotkeyManager:
         if self._is_suspended():
             return True
 
-        # Ignore synthetic SendInput/keybd_event traffic (e.g. Ctrl+V, modifier KEYUPs, vkE8 masks)
-        # so an earlier take's paste can never interrupt or desync a back-to-back recording.
-        if int(getattr(data, "flags", 0)) & _LLKHF_INJECTED:
+        # Ignore ONLY VoiceFlow's own synthetic SendInput/keybd_event traffic (tagged with dwExtraInfo)
+        # so an earlier take's paste can never interrupt a back-to-back recording, while external remappers
+        # like VibeController / PowerToys / AutoHotkey continue triggering hotkeys normally.
+        if _is_own_injected_event(data, _LLKHF_INJECTED):
             return True
 
         vk = int(getattr(data, "vkCode", 0))
@@ -469,7 +478,7 @@ class HotkeyManager:
     def _mouse_event_filter(self, msg, data):
         if self._is_suspended():
             return True
-        if int(getattr(data, "flags", 0)) & _LLMHF_INJECTED:
+        if _is_own_injected_event(data, _LLMHF_INJECTED):
             return True
         if self._spec.input_type != "mouse" or msg not in (_WM_XBUTTONDOWN, _WM_XBUTTONUP):
             return True

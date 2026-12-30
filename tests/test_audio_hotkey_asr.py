@@ -955,6 +955,7 @@ def test_back_to_back_injected_keyup_rdp_keepalive_and_vad_silence_trim(monkeypa
     monkeypatch.setattr(cap_mod, "_ACTIVE_STREAMS", 0)
     monkeypatch.setattr(cap_mod, "_audio_input_fingerprint", lambda: cur_fp[0])
     monkeypatch.setattr(cap_mod, "_refresh_portaudio", lambda: refreshed.__setitem__("n", refreshed["n"] + 1))
+    monkeypatch.setattr("sounddevice.query_hostapis", lambda *a, **k: [{"name": "MME", "default_input_device": 0}])
     monkeypatch.setattr("sounddevice.query_devices", lambda dev=None, kind=None: fake_devs if dev is None and kind is None else fake_devs[0 if dev is None else dev])
 
     # First call records baseline fingerprint (0 refresh)
@@ -964,7 +965,7 @@ def test_back_to_back_injected_keyup_rdp_keepalive_and_vad_silence_trim(monkeypa
     assert cap_mod._sync_portaudio_devices(force=False) is True and refreshed["n"] == 1
     assert cap_mod._sync_portaudio_devices(force=False) is False and refreshed["n"] == 1
 
-    # Named device fails open -> falls back cleanly to system default (None) without needing refresh
+    # Named device fails open -> falls back cleanly to non-virtual default mic without needing refresh
     def _fail_named(*, device, **kw):
         opened_devs.append(device)
         if device == 1:
@@ -974,7 +975,7 @@ def test_back_to_back_injected_keyup_rdp_keepalive_and_vad_silence_trim(monkeypa
     monkeypatch.setattr("sounddevice.InputStream", _fail_named)
     cap_fb = AudioCapture(device_name="USB Headset")
     assert cap_fb.start() is True
-    assert 1 in opened_devs and opened_devs[-1] is None and refreshed["n"] == 1
+    assert 1 in opened_devs and opened_devs[-1] == 0 and cap_fb._using_fallback is True and refreshed["n"] == 1
     cap_fb.stop()
 
     # Same-name reconnect failure (fingerprint unchanged) -> forced refresh recovers cleanly

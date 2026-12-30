@@ -182,9 +182,10 @@ class XAsrInference:
     def transcribe(self, samples: np.ndarray) -> str:
         if samples is None or len(samples) < 1600:
             return ""
-        # Append 200ms silence tail so final syllable is emitted cleanly before encoder ends
-        tail = np.zeros(3200, dtype=np.float32)
-        wav = np.concatenate([np.asarray(samples, dtype=np.float32).reshape(-1), tail])
+        # Pad 250ms head + 350ms tail silence (~16ms compute @ RTF 0.027) so Zipformer2 conv/right-context never clips boundary syllables
+        head = np.zeros(4000, dtype=np.float32)
+        tail = np.zeros(5600, dtype=np.float32)
+        wav = np.concatenate([head, np.asarray(samples, dtype=np.float32).reshape(-1), tail])
         feat = self._fbank.extract(wav)
         t_real = feat.shape[0]
         if t_real == 0:

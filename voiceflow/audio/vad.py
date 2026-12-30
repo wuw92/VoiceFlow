@@ -174,10 +174,22 @@ class VadSegmenter:
         self._remainder = np.empty(0, dtype=np.float32)
         self._frames: List[np.ndarray] = []
         self._frame_speech: List[bool] = []
+        self._frame_probs: List[float] = []
         self._speech_frames = 0
         self._trailing_silence = 0
         self._emitted_segments = 0
         self._incoming_overlap_frames = 0
+
+    @property
+    def trailing_silence_ms(self) -> float:
+        """Trailing duration (ms) below the soft speech-envelope threshold (protects fading consonants)."""
+        soft = min(0.15, self._threshold * 0.3)
+        sil = 0
+        for p in reversed(self._frame_probs):
+            if p >= soft:
+                break
+            sil += 1
+        return sil * FRAME_SAMPLES * 1000.0 / SAMPLE_RATE
 
     def _rebuild_tail_state(self) -> None:
         self._speech_frames = sum(1 for s in self._frame_speech if s)
@@ -220,10 +232,12 @@ class VadSegmenter:
         while pos + FRAME_SAMPLES <= total:
             frame = buf[pos : pos + FRAME_SAMPLES]
             pos += FRAME_SAMPLES
-            is_speech = self._vad.speech_prob(frame) >= self._threshold
+            prob = float(self._vad.speech_prob(frame))
+            is_speech = prob >= self._threshold
 
             self._frames.append(frame)
             self._frame_speech.append(is_speech)
+            self._frame_probs.append(prob)
             if is_speech:
                 self._speech_frames += 1
                 self._trailing_silence = 0
@@ -259,6 +273,7 @@ class VadSegmenter:
         cut_frames = max(0, min(cut_frames, len(self._frames)))
         self._frames = self._frames[cut_frames:]
         self._frame_speech = self._frame_speech[cut_frames:]
+        self._frame_probs = self._frame_probs[cut_frames:]
         self._incoming_overlap_frames = 0
         self._rebuild_tail_state()
 
@@ -268,9 +283,11 @@ class VadSegmenter:
         frame_speech: List[bool],
         *,
         allow_trim_head: bool,
-        pad_frames: int = 4,
+        frame_probs: Optional[List[float]] = None,
+        soft_threshold: float = 0.15,
+        pad_frames: int = 5,
     ) -> np.ndarray:
-        """Strip pure leading/trailing silence (keeping ~128ms padding) to cut ASR encoder load & silence hallucinations."""
+        """Dual-threshold silence trim: expand outward across low-probability onset/decay frames, then keep ~160ms pad."""
         n = len(frames)
         if n == 0:
             return np.empty(0, dtype=np.float32)
@@ -278,6 +295,32 @@ class VadSegmenter:
         if first is None:
             return np.concatenate(frames)
         last = n - 1 - next(i for i, s in enumerate(reversed(frame_speech)) if s)
+
+        if frame_probs is not None and len(frame_probs) == n:
+            # Expand outward from confirmed speech across soft onset/tail frames (bridging up to 2 dip frames)
+            gap = 0
+            i = first - 1
+            while i >= 0:
+                if frame_probs[i] >= soft_threshold:
+                    first = i
+                    gap = 0
+                else:
+                    gap += 1
+                    if gap > 2:
+                        break
+                i -= 1
+            gap = 0
+            j = last + 1
+            while j < n:
+                if frame_probs[j] >= soft_threshold:
+                    last = j
+                    gap = 0
+                else:
+                    gap += 1
+                    if gap > 2:
+                        break
+                j += 1
+
         start = max(0, first - pad_frames) if allow_trim_head else 0
         end = min(n, last + pad_frames + 1)
         return np.concatenate(frames[start:end])
@@ -293,6 +336,8 @@ class VadSegmenter:
                 self._frames[:cut_frames],
                 self._frame_speech[:cut_frames],
                 allow_trim_head=(self._incoming_overlap_frames == 0),
+                frame_probs=self._frame_probs[:cut_frames],
+                soft_threshold=min(0.15, self._threshold * 0.3),
             )
             seg = AudioSegment(samples=pcm, overlap_sec=incoming_ov_sec, has_speech=True)
             self._emitted_segments += 1
@@ -301,6 +346,7 @@ class VadSegmenter:
         keep_from = cut_frames - retained
         self._frames = self._frames[keep_from:]
         self._frame_speech = self._frame_speech[keep_from:]
+        self._frame_probs = self._frame_probs[keep_from:]
         self._incoming_overlap_frames = retained
         self._rebuild_tail_state()
         return seg
@@ -309,9 +355,10 @@ class VadSegmenter:
         if self._remainder.size >= FRAME_SAMPLES // 2:
             padded = np.zeros(FRAME_SAMPLES, dtype=np.float32)
             padded[: self._remainder.size] = self._remainder
-            is_speech = self._vad.speech_prob(padded) >= self._threshold
+            prob = float(self._vad.speech_prob(padded))
             self._frames.append(self._remainder.copy())
-            self._frame_speech.append(is_speech)
+            self._frame_speech.append(prob >= self._threshold)
+            self._frame_probs.append(prob)
             self._remainder = np.empty(0, dtype=np.float32)
             self._rebuild_tail_state()
 
@@ -326,6 +373,8 @@ class VadSegmenter:
                 self._frames,
                 self._frame_speech,
                 allow_trim_head=(self._incoming_overlap_frames == 0),
+                frame_probs=self._frame_probs,
+                soft_threshold=min(0.15, self._threshold * 0.3),
             )
             if self._remainder.size > 0 and self._frame_speech[-1]:
                 pcm = np.concatenate([pcm, self._remainder])

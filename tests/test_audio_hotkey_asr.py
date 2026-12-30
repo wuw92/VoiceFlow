@@ -939,7 +939,7 @@ def test_back_to_back_injected_keyup_rdp_keepalive_and_vad_silence_trim(monkeypa
     assert cap_rf.start() is True and refreshed["n"] == before_rf + 1
     cap_rf.stop()
 
-    # 4) VadSegmenter trims pure leading/trailing silence while retaining ~128ms padding
+    # 4) Dual-threshold VadSegmenter preserves soft onset/decay envelopes (>=0.15) plus 5-frame (~160ms) pad
     class PatternVad:
         def __init__(self):
             self.idx = 0
@@ -947,15 +947,21 @@ def test_back_to_back_injected_keyup_rdp_keepalive_and_vad_silence_trim(monkeypa
             self.idx = 0
         def speech_prob(self, frame):
             self.idx += 1
-            # Frames 31..45 (15 frames = 0.48s) are speech; frames 1..30 and 46..80 are silence
-            return 0.9 if 31 <= self.idx <= 45 else 0.05
+            # Frames 29..30 soft onset (0.25), 31..45 confirmed speech (0.9), 46..47 soft tail (0.20), rest 0.05
+            if 31 <= self.idx <= 45:
+                return 0.9
+            if self.idx in (29, 30, 46, 47):
+                return 0.22
+            return 0.05
 
     seg = VadSegmenter(vad=PatternVad(), min_seg_sec=4.0, max_seg_sec=9.0, silence_ms=1000)
     assert seg.push(np.zeros(80 * 512, dtype=np.float32)) == []
+    # Trailing frames 48..80 (33 frames) are below soft threshold -> trailing_silence_ms == 33 * 32ms
+    assert abs(seg.trailing_silence_ms - 33 * 32.0) < 1e-6
     tail = seg.flush()
     assert tail.has_speech is True
-    # 15 speech frames + 4 head pad + 4 tail pad = 23 frames (vs 80 total frames)
-    assert len(tail.samples) == 23 * 512
+    # Soft envelope 29..47 (19 frames) + 5 head pad + 5 tail pad = 29 frames (vs 80 total frames)
+    assert len(tail.samples) == 29 * 512
 
 
 def test_x_asr_fbank_padding_and_detokenization():

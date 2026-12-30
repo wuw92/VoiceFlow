@@ -430,6 +430,10 @@ class AudioCapture:
         with self._lock:
             if not self._running:
                 return None
+            # Immediately finalize any prior session still draining tail frames so back-to-back starts never block
+            if self._active_q is not None:
+                self._active_q.put_nowait(None)
+                self._active_q = None
             for chunk in self._preroll:
                 session_q.put_nowait(chunk)
             self._preroll.clear()

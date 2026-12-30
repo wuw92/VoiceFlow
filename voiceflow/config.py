@@ -61,7 +61,7 @@ class InputConfig:
     suppress: bool = True
     hold_threshold_sec: float = 0.35
     audio_device: str = ""
-    preroll_ms: int = 300
+    preroll_ms: int = 450
 
     @property
     def input_type(self) -> str:
@@ -159,7 +159,7 @@ class AppConfig:
             suppress=bool(inp.get("suppress", True)),
             hold_threshold_sec=_clamp_f(inp.get("hold_threshold_sec", 0.35), 0.15, 1.0, 0.35),
             audio_device=str(inp.get("audio_device", "")),
-            preroll_ms=_clamp_i(inp.get("preroll_ms", 300), 100, 800, 300),
+            preroll_ms=_clamp_i(inp.get("preroll_ms", 450), 100, 800, 450),
         )
 
         u = raw.get("ui") if isinstance(raw.get("ui"), dict) else {}

@@ -55,6 +55,10 @@ from voiceflow.ui.hud import StatusHUD
 
 
 _ASR_CTX_TERM_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.\-+]{1,24}")
+_STOP_SENTINEL = object()
+_TAIL_DRAIN_MAX_SEC = 0.25         # Hard cap for in-flight WASAPI/RDP tail audio after key release
+_TAIL_ALREADY_SILENT_MS = 120.0    # >= 120ms silent before release -> 0ms drain wait
+_TAIL_DECAY_SILENT_MS = 96.0       # 3 consecutive quiet 32ms frames during drain -> early exit
 
 
 @dataclass(frozen=True)
@@ -727,7 +731,8 @@ class DictationController:
                 wd.start()
 
         if self._audio:
-            self._audio.end_session(sess.audio_q)
+            # Wake pump immediately: already-silent releases close with 0ms wait; mid-word releases drain <=250ms
+            sess.audio_q.put_nowait(_STOP_SENTINEL)
         else:
             sess.audio_q.put_nowait(None)
 
@@ -769,25 +774,54 @@ class DictationController:
                 trailing_silence_ms=a.vad_trailing_silence_ms,
             )
 
-            while not sess.cancel_event.is_set() and not self._shutting_down.is_set():
-                chunk = sess.audio_q.get()
-                if chunk is None:
-                    break
-                if sess.eval_allowed:
-                    sess.pcm_chunks.append(chunk)
-                for seg in chunker.push(chunk):
-                    if sess.cancel_event.is_set() or self._shutting_down.is_set():
-                        return
-                    self.asr.submit(
-                        session_id=sess.take_id,
-                        samples=seg.samples,
-                        overlap=seg.overlap_sec,
-                        is_final=False,
-                        context=sess.current_asr_context,
-                        language=a.language,
-                        cancel_event=sess.cancel_event,
-                        on_result=lambda r, s=sess: self._on_asr_chunk(s, r),
-                    )
+            drain_deadline: Optional[float] = None
+            ended_audio = False
+            try:
+                while not sess.cancel_event.is_set() and not self._shutting_down.is_set():
+                    if drain_deadline is None:
+                        chunk = sess.audio_q.get()
+                    else:
+                        remaining = drain_deadline - time.monotonic()
+                        if remaining <= 0.0:
+                            break
+                        try:
+                            chunk = sess.audio_q.get(timeout=remaining)
+                        except queue.Empty:
+                            break
+
+                    if chunk is None:
+                        ended_audio = True
+                        break
+                    if chunk is _STOP_SENTINEL:
+                        if chunker.trailing_silence_ms >= _TAIL_ALREADY_SILENT_MS:
+                            break
+                        if drain_deadline is None:
+                            drain_deadline = time.monotonic() + _TAIL_DRAIN_MAX_SEC
+                        continue
+
+                    if sess.eval_allowed:
+                        sess.pcm_chunks.append(chunk)
+                    for seg in chunker.push(chunk):
+                        if sess.cancel_event.is_set() or self._shutting_down.is_set():
+                            return
+                        self.asr.submit(
+                            session_id=sess.take_id,
+                            samples=seg.samples,
+                            overlap=seg.overlap_sec,
+                            is_final=False,
+                            context=sess.current_asr_context,
+                            language=a.language,
+                            cancel_event=sess.cancel_event,
+                            on_result=lambda r, s=sess: self._on_asr_chunk(s, r),
+                        )
+                    if drain_deadline is not None and chunker.trailing_silence_ms >= _TAIL_DECAY_SILENT_MS:
+                        break
+            finally:
+                if self._audio and not ended_audio:
+                    try:
+                        self._audio.end_session(sess.audio_q)
+                    except Exception:
+                        pass
 
             if sess.cancel_event.is_set() or self._shutting_down.is_set():
                 return

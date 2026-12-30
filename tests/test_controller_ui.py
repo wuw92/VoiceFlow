@@ -942,3 +942,102 @@ def test_hud_self_healing_restart_and_clipboard_owner_recreation(monkeypatch):
     )
     asr_ctx = sess.current_asr_context()
     assert "PR" in asr_ctx and "PowerShell" in asr_ctx and "继续讨论后面的问题" in asr_ctx
+
+
+def test_adaptive_tail_drain_zero_wait_when_silent_and_captures_in_flight_speech(tmp_path, monkeypatch):
+    """Adaptive tail drain exits with 0ms wait if already silent, captures post-release tail if speaking, and yields on back-to-back start."""
+    import queue as _q
+    from voiceflow.audio.capture import AudioCapture
+
+    # Fake VAD: high amplitude (>0.2) -> prob 0.9, low amplitude -> prob 0.01
+    class AmpVad:
+        def reset(self): pass
+        def speech_prob(self, frame):
+            return 0.9 if float(np.max(np.abs(frame))) > 0.2 else 0.01
+
+    monkeypatch.setattr("voiceflow.controller.create_vad", lambda *a, **kw: AmpVad())
+
+    submitted_lens = []
+    done_ev = threading.Event()
+
+    class StubAudio:
+        def __init__(self):
+            self.queues = []
+            self.ended = []
+        def begin_session(self):
+            q = _q.Queue()
+            if self.queues:
+                self.queues[-1].put_nowait(None)
+            self.queues.append(q)
+            return q
+        def end_session(self, q):
+            self.ended.append(q)
+            q.put_nowait(None)
+        def stop(self): pass
+
+    class StubAsr:
+        name = "x_asr"
+        def transcribe(self, samples, **kw):
+            submitted_lens.append(len(samples))
+            done_ev.set()
+            return "测试"
+        def update_hotwords(self, w): pass
+        def close(self): pass
+
+    cfg = merge_config_patch(AppConfig(), {"polish": {"enabled": False}, "ui": {"hud_enabled": False}})
+    ctl = DictationController(
+        cfg=cfg,
+        models_dir=tmp_path / "m_tail",
+        deliverer=type("D", (), {"deliver": lambda self, t, tgt: DeliveryResult(True, True, False, "ok", t)})(),
+        enable_hw_io=False,
+    )
+    stub_audio = StubAudio()
+    ctl._audio = stub_audio
+    ctl.asr.stop()
+    ctl.asr = AsrWorker(models_dir=tmp_path / "m_tail", engine_factory=lambda *a, **kw: StubAsr())
+    ctl.asr.load_engine("x_asr")
+    assert ctl.asr.wait_ready(timeout=3.0)
+    try:
+        # 1) Already silent (>=120ms) at release -> closes immediately without waiting 250ms cap
+        assert ctl.start_dictation() is not None
+        q1 = stub_audio.queues[-1]
+        q1.put(np.full(512 * 8, 0.5, dtype=np.float32))   # 256ms speech
+        q1.put(np.zeros(512 * 6, dtype=np.float32))       # 192ms silence (>= 120ms)
+        time.sleep(0.05)  # let pump process speech + trailing silence
+        done_ev.clear()
+        t0 = time.perf_counter()
+        ctl.stop_dictation()
+        assert done_ev.wait(timeout=2.0)
+        assert (time.perf_counter() - t0) < 0.15  # Proves 0ms drain wait (well below 250ms cap)
+        assert q1 in stub_audio.ended
+
+        # 2) Mid-speech at release -> drains post-release tail frames until speech decays (< 250ms)
+        submitted_lens.clear()
+        done_ev.clear()
+        assert ctl.start_dictation() is not None
+        q2 = stub_audio.queues[-1]
+        q2.put(np.full(512 * 8, 0.5, dtype=np.float32))   # 256ms active speech right up to key release
+        time.sleep(0.04)
+        ctl.stop_dictation()
+        # Simulate in-flight WASAPI/RDP tail audio arriving 30ms & 70ms AFTER key release
+        time.sleep(0.03)
+        q2.put(np.full(512 * 4, 0.5, dtype=np.float32))   # 128ms extra in-flight speech syllable!
+        time.sleep(0.03)
+        q2.put(np.zeros(512 * 4, dtype=np.float32))       # 128ms decay silence -> triggers early exit
+        assert done_ev.wait(timeout=2.0)
+        # Must include BOTH pre-release 8 frames AND post-release 4 speech frames (>= 12 frames = 6144 samples)
+        assert submitted_lens and submitted_lens[-1] >= 12 * 512
+
+        # 3) AudioCapture.begin_session immediately sends EOF to any prior draining queue on back-to-back start
+        cap = AudioCapture()
+        cap._running = True
+        cap._stream = type("S", (), {"active": True})()
+        cap._last_callback_at = time.monotonic()
+        first_q = cap.begin_session()
+        second_q = cap.begin_session()
+        assert first_q is not None and second_q is not None and first_q is not second_q
+        assert first_q.get_nowait() is None  # Prior draining queue instantly finalized!
+    finally:
+        ctl._audio = None
+        ctl.stop()
+

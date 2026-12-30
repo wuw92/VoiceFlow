@@ -33,14 +33,86 @@ def parse_hotword_primary(line: str) -> str:
     return s
 
 
+def _sanitize_hotword_token(raw: str) -> str:
+    s = (raw or "").replace("\r", " ").replace("\n", " ").replace("|", " ").replace("~~~", " ")
+    return " ".join(s.split()).strip()
+
+
+def upsert_hotword_safely(path: Path, primary: str, alias: str = "", *, max_aliases: int = 5) -> Tuple[bool, str]:
+    """
+    Atomically add `primary` (with optional `| alias`) or merge `alias` into an existing `primary` line,
+    preserving existing aliases and `~~~` blacklist suffixes.
+    Returns (changed, resulting_entry_line).
+    """
+    clean_primary = _sanitize_hotword_token(primary)
+    clean_alias = _sanitize_hotword_token(alias)
+    if not clean_primary:
+        return False, ""
+    if clean_alias.lower() == clean_primary.lower():
+        clean_alias = ""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = path.read_text(encoding="utf-8", errors="ignore") if path.is_file() else ""
+    lines = raw.splitlines()
+    target_key = clean_primary.lower()
+
+    for idx, line in enumerate(lines):
+        if parse_hotword_primary(line).lower() != target_key:
+            continue
+        stripped = line.strip()
+        if "~~~" in stripped:
+            hw_part, bl_part = stripped.split("~~~", 1)
+            bl_suffix = " ~~~ " + bl_part.strip()
+        else:
+            hw_part, bl_suffix = stripped, ""
+        parts = [p.strip() for p in hw_part.split("|") if p.strip()]
+        if not parts:
+            parts = [clean_primary]
+        existing_lower = {p.lower() for p in parts}
+        if not clean_alias or clean_alias.lower() in existing_lower or len(parts) - 1 >= max_aliases:
+            return False, stripped
+        parts.append(clean_alias)
+        new_line = " | ".join(parts) + bl_suffix
+        lines[idx] = new_line
+        updated = "\n".join(lines) + "\n"
+        tmp = path.with_suffix(".txt.tmp")
+        tmp.write_text(updated, encoding="utf-8")
+        tmp.replace(path)
+        return True, new_line
+
+    entry = f"{clean_primary} | {clean_alias}" if clean_alias else clean_primary
+    suffix = "" if (not raw or raw.endswith("\n")) else "\n"
+    updated = f"{raw}{suffix}{entry}\n"
+    tmp = path.with_suffix(".txt.tmp")
+    tmp.write_text(updated, encoding="utf-8")
+    tmp.replace(path)
+    return True, entry
+
+
 def append_hotword_safely(path: Path, term: str) -> bool:
     """
-    Atomically append a hotword without clobbering existing '|' aliases or '~~~' blacklists.
-    Returns True if newly added, False if already present.
+    Atomically append a hotword (or merge '|' aliases onto an existing primary) without clobbering
+    existing '|' aliases or '~~~' blacklists. Returns True if hotwords.txt changed.
     """
-    clean = term.strip()
-    if not clean:
+    clean = (term or "").strip()
+    if not clean or clean.startswith("#"):
         return False
+    primary = parse_hotword_primary(clean)
+    if not primary:
+        return False
+    if "~~~" not in clean and "|" in clean:
+        parts = [_sanitize_hotword_token(p) for p in clean.split("|") if _sanitize_hotword_token(p)]
+        if not parts:
+            return False
+        changed_any = False
+        first_primary = parts[0]
+        if len(parts) == 1:
+            changed, _ = upsert_hotword_safely(path, first_primary)
+            return changed
+        for alias in parts[1:]:
+            changed, _ = upsert_hotword_safely(path, first_primary, alias)
+            changed_any = changed_any or changed
+        return changed_any
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = path.read_text(encoding="utf-8", errors="ignore") if path.is_file() else ""
     existing_primaries = {
@@ -48,7 +120,7 @@ def append_hotword_safely(path: Path, term: str) -> bool:
         for line in raw.splitlines()
         if parse_hotword_primary(line)
     }
-    if clean.lower() in existing_primaries:
+    if primary.lower() in existing_primaries:
         return False
 
     suffix = "" if (not raw or raw.endswith("\n")) else "\n"
@@ -204,6 +276,13 @@ class LexiconStore:
         if added:
             self.reload()
         return added
+
+    def upsert_hotword(self, primary: str, alias: str = "") -> Tuple[bool, str]:
+        with self._lock:
+            changed, entry = upsert_hotword_safely(self.hotwords_path, primary, alias)
+        if changed:
+            self.reload()
+        return changed, entry
 
     def apply(self, text: str) -> Tuple[str, List[str]]:
         """

@@ -98,12 +98,14 @@ _HTML_PAGE = r"""<!DOCTYPE html>
   label.fld { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
   .chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--border); font-size: 12px; background: var(--card); }
-  .chip .auto-badge { font-style: normal; font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); }
   .chip button { border: none; background: none; color: var(--muted); cursor: pointer; padding: 0; font-size: 14px; line-height: 1; }
   .hist-item { padding: 12px 18px; border-top: 1px solid var(--border); }
   .hist-item:first-child { border-top: none; }
   .hist-top { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--muted); }
-  .hist-txt { margin-top: 5px; font-size: 14px; white-space: pre-wrap; word-break: break-word; }
+  .hist-txt { margin-top: 5px; font-size: 14px; white-space: pre-wrap; word-break: break-word; cursor: text; user-select: text; }
+  .fix-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; padding: 8px 10px; border-radius: 10px; background: var(--bg); border: 1px solid var(--accent); }
+  .fix-wrong { padding: 3px 8px; border-radius: 6px; background: var(--err-soft); color: var(--err); font-size: 12px; font-weight: 600; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .fix-bar input { flex: 1; min-width: 140px; padding: 5px 9px; font-size: 13px; }
   .empty { padding: 28px 18px; text-align: center; color: var(--muted); font-size: 13px; }
   .switch { position: relative; display: inline-block; width: 38px; height: 22px; flex-shrink: 0; }
   .switch input { opacity: 0; width: 0; height: 0; }
@@ -172,7 +174,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
       </div>
       <div class="sub-panel" id="vocabDrawer" style="display:none">
         <div style="display:flex;gap:8px">
-          <input type="text" id="hwInput" placeholder="添加人名、品牌或专业术语" style="flex:1" onkeydown="if(event.key==='Enter')addHotword()" />
+          <input type="text" id="hwInput" placeholder="添加常用词（支持 主词 | 错词，如 VoiceFlow | voicecode）" style="flex:1" onkeydown="if(event.key==='Enter')addHotword()" />
           <button class="btn primary" onclick="addHotword()">添加</button>
         </div>
         <div class="chips" id="hwChips"></div>
@@ -234,10 +236,11 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 
   <!-- VIEW 2: HISTORY -->
   <div id="viewHistory" style="display:none">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
       <div class="sec-title" style="margin:0">最近听写</div>
       <button class="btn ghost danger" id="btnClearHist" onclick="clearHistory()">清空</button>
     </div>
+    <div class="desc" style="margin:0 4px 10px">划选或双击任意错词，可直接纠正并加入常用词库。</div>
     <div class="card" id="histList"><div class="empty">暂无听写记录</div></div>
   </div>
 </div>
@@ -253,6 +256,7 @@ let STATE = null;
 let HOTWORDS = [];
 let MODEL_POLL = null;
 let OFFLINE = false;
+let FIX_STATE = null;
 let HK_CAPTURING = false;
 let HK_HELD_MODS = new Map();
 let HK_PEAK_MODS = new Map();
@@ -477,6 +481,7 @@ function renderHistory(items) {
   const box = document.getElementById("histList");
   document.getElementById("btnClearHist").style.display = items.length ? "" : "none";
   if (!items.length) {
+    FIX_STATE = null;
     box.innerHTML = `<div class="empty">暂无听写记录</div>`;
     return;
   }
@@ -489,17 +494,78 @@ function renderHistory(items) {
       else if (h.note === "incomplete") statusTag = `<span class="tag err">部分内容</span>`;
       else statusTag = `<span class="tag err">未能粘贴</span>`;
     }
-    return `<div class="hist-item"><div class="hist-top"><div class="actions"><span>${dt}</span>${statusTag}</div><button class="btn ghost" onclick="copyHist(${i})">复制</button></div><div class="hist-txt">${esc(h.final_text)}</div></div>`;
+    const showFix = FIX_STATE && FIX_STATE.takeId === h.take_id;
+    const fixBar = showFix
+      ? `<div class="fix-bar"><span class="fix-wrong" title="${esc(FIX_STATE.wrong)}">${esc(FIX_STATE.wrong)}</span><span class="desc" style="margin:0">→</span><input type="text" id="fixRightInput" placeholder="输入正确词，回车记住" onkeydown="onFixKeyDown(event)" /><button class="btn primary" onclick="saveHistFix()">记住</button><button class="btn ghost" onclick="closeHistFix()">取消</button></div>`
+      : "";
+    return `<div class="hist-item"><div class="hist-top"><div class="actions"><span>${dt}</span>${statusTag}</div><button class="btn ghost" onclick="copyHist(${i})">复制</button></div><div class="hist-txt" id="histTxt_${i}" onmouseup="onHistSelect(${i})" onkeyup="onHistSelect(${i})">${esc(h.final_text)}</div>${fixBar}</div>`;
   }).join("");
+  if (FIX_STATE) {
+    const inp = document.getElementById("fixRightInput");
+    if (inp) inp.focus();
+  }
+}
+
+function onHistSelect(i) {
+  const el = document.getElementById(`histTxt_${i}`);
+  const item = STATE?.history?.[i];
+  if (!el || !item) return;
+  const selObj = window.getSelection();
+  if (!selObj || selObj.isCollapsed || selObj.rangeCount === 0) return;
+  const range = selObj.getRangeAt(0);
+  if (!el.contains(range.commonAncestorContainer)) return;
+  const wrong = selObj.toString().replace(/[\r\n]+/g, " ").trim();
+  if (!wrong) return;
+  if (wrong.length < 2) {
+    toast("请划选完整的词（至少 2 个字符）");
+    return;
+  }
+  if (wrong.length > 40) {
+    toast("请划选单个词或短语（≤40 字符）");
+    return;
+  }
+  if (FIX_STATE && FIX_STATE.takeId === item.take_id && FIX_STATE.wrong === wrong) return;
+  FIX_STATE = { idx: i, takeId: item.take_id, wrong };
+  renderHistory(STATE.history || []);
+}
+
+function closeHistFix() {
+  FIX_STATE = null;
+  if (STATE) renderHistory(STATE.history || []);
+}
+
+function onFixKeyDown(e) {
+  if (e.key === "Enter") { e.preventDefault(); saveHistFix(); }
+  else if (e.key === "Escape") { e.preventDefault(); closeHistFix(); }
+}
+
+async function saveHistFix() {
+  if (!FIX_STATE) return;
+  const inp = document.getElementById("fixRightInput");
+  const right = (inp ? inp.value : "").trim();
+  if (!right) { if (inp) inp.focus(); return; }
+  try {
+    const res = await api("/api/history/correct", "POST", {
+      take_id: FIX_STATE.takeId,
+      wrong: FIX_STATE.wrong,
+      right,
+    });
+    FIX_STATE = null;
+    if (STATE) STATE.history = res.history || [];
+    HOTWORDS = res.hotword_items || [];
+    renderHistory(res.history || []);
+    renderHotwords();
+    toast(`已记住：${res.entry}`);
+  } catch (e) {
+    toast(e.message || "保存失败");
+  }
 }
 
 function renderHotwords() {
   document.getElementById("vocabCount").textContent = `${HOTWORDS.length} 个`;
   document.getElementById("hwChips").innerHTML = HOTWORDS.map((item, i) => {
     const txt = typeof item === "string" ? item : item.text;
-    const isAuto = typeof item === "object" && Boolean(item.auto);
-    const badge = isAuto ? `<em class="auto-badge" title="从你的修改中自动学习，删除后不再自动添加">自动</em>` : "";
-    return `<span class="chip">${esc(txt)}${badge}<button aria-label="删除 ${esc(txt)}" onclick="removeHotword(${i})">×</button></span>`;
+    return `<span class="chip">${esc(txt)}<button aria-label="删除 ${esc(txt)}" onclick="removeHotword(${i})">×</button></span>`;
   }).join("");
 }
 
@@ -699,7 +765,7 @@ setInterval(async () => {
     const r = await api("/api/audio/level");
     document.getElementById("micBar").style.width = Math.min(100, Math.round((r.level || 0) * 100)) + "%";
     if (typeof r.mic_active === "boolean") updateMicTestBtn(r.mic_active);
-    if (typeof r.history_ver === "number" && LAST_HIST_VER !== -1 && r.history_ver !== LAST_HIST_VER) {
+    if (typeof r.history_ver === "number" && LAST_HIST_VER !== -1 && r.history_ver !== LAST_HIST_VER && !FIX_STATE) {
       refreshHistory();
     }
     if (typeof r.history_ver === "number") LAST_HIST_VER = r.history_ver;
@@ -748,6 +814,9 @@ class SettingsWebServer:
         except ValueError:
             return {"hotkey_label": str(raw_key or ""), "hotkey_bare_alt": False}
 
+    def _hotword_items(self) -> list[Dict[str, Any]]:
+        return [{"text": w} for w in self._ctl.lexicon.list_hotwords()]
+
     def _build_state(self) -> Dict[str, Any]:
         cfg_dict, has_key = self._masked_config_dict()
         return {
@@ -759,7 +828,7 @@ class SettingsWebServer:
             "audio_devices": AudioCapture.list_input_devices(),
             "models": self._ctl.list_model_rows(),
             "history": self._ctl.history.list_items(),
-            "hotword_items": self._ctl.learner.list_hotword_items(),
+            "hotword_items": self._hotword_items(),
             "eval_stats": self._ctl.eval_ring.stats(),
         }
 
@@ -910,11 +979,18 @@ class SettingsWebServer:
                                 prov.close()
                             self._send_json(200, {"ok": True, "connected": ok, "message": msg})
                         elif route == "/api/hotwords/add":
-                            items = parent._ctl.learner.add_manual_hotword(str(body.get("term", "")))
-                            self._send_json(200, {"ok": True, "hotword_items": items})
+                            parent._ctl.lexicon.add_hotword(str(body.get("term", "")))
+                            self._send_json(200, {"ok": True, "hotword_items": parent._hotword_items()})
                         elif route == "/api/hotwords":
-                            items = parent._ctl.learner.replace_hotwords(list(body.get("hotwords") or []))
-                            self._send_json(200, {"ok": True, "hotword_items": items})
+                            parent._ctl.lexicon.save_hotwords(list(body.get("hotwords") or []))
+                            self._send_json(200, {"ok": True, "hotword_items": parent._hotword_items()})
+                        elif route == "/api/history/correct":
+                            res = parent._ctl.correct_history_term(
+                                str(body.get("take_id", "")),
+                                str(body.get("wrong", "")),
+                                str(body.get("right", "")),
+                            )
+                            self._send_json(200, {"ok": True, **res})
                         elif route == "/api/history/clear":
                             parent._ctl.history.clear()
                             self._send_json(200, {"ok": True})

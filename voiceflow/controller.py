@@ -32,7 +32,6 @@ from voiceflow.config import (
     save_config,
 )
 from voiceflow.input.hotkey import HotkeyManager
-from voiceflow.lexicon.learner import PassiveCorrectionLearner, PostPasteObserver
 from voiceflow.lexicon.store import LexiconStore
 from voiceflow.logging_setup import logger
 from voiceflow.models_manager import ModelManager
@@ -182,11 +181,6 @@ class DictationController:
         )
         self.asr = AsrWorker(models_dir=models_dir, on_status=self._emit_status)
         self.lexicon = LexiconStore(on_hotwords_changed=self._on_hotwords_changed)
-        self.learner = PassiveCorrectionLearner(self.lexicon)
-        self.post_paste_observer = PostPasteObserver(
-            self.learner,
-            is_busy=lambda: self._recording_session is not None,
-        )
         self.hud = StatusHUD(enabled=initial_cfg.ui.hud_enabled and enable_hw_io)
 
         self._session_lock = threading.Lock()
@@ -426,7 +420,6 @@ class DictationController:
         if self._shutting_down.is_set():
             return
         self._shutting_down.set()
-        self.post_paste_observer.stop()
         logger.info("[Controller] Shutting down VoiceFlow...")
 
         if self._hotkey:
@@ -583,6 +576,30 @@ class DictationController:
             self.hud.show_copied("已复制上次听写")
         return ok
 
+    def correct_history_term(self, take_id: str, wrong: str, right: str) -> Dict[str, Any]:
+        """Explicit Select-to-Fix: learn `right | wrong` into hotwords.txt (1-shot) and update the history item."""
+        clean_wrong = " ".join((wrong or "").replace("\r", " ").replace("\n", " ").split()).strip()
+        clean_right = " ".join((right or "").replace("\r", " ").replace("\n", " ").split()).strip()
+        if not clean_wrong or not clean_right:
+            raise ValueError("请提供原词和正确词")
+        if len(clean_wrong) > 40 or len(clean_right) > 40:
+            raise ValueError("词条过长，请划选单个词或短语（≤40 字符）")
+        if len(clean_right) < 2 or len(clean_wrong) < 2:
+            raise ValueError("请划选完整的词（至少 2 个字符），避免单字误替换")
+        if clean_wrong == clean_right:
+            raise ValueError("正确词与原词相同")
+
+        changed, entry = self.lexicon.upsert_hotword(clean_right, alias=clean_wrong)
+        if take_id:
+            self.history.replace_text(take_id, clean_wrong, clean_right)
+        logger.info(f"[Lexicon] Explicit history correction saved: {entry!r} (changed={changed})")
+        return {
+            "entry": entry,
+            "changed": changed,
+            "history": self.history.list_items(),
+            "hotword_items": [{"text": w} for w in self.lexicon.list_hotwords()],
+        }
+
     def get_audio_level(self) -> float:
         return self._audio.current_level if self._audio is not None else 0.0
 
@@ -639,7 +656,6 @@ class DictationController:
             cfg = rt.cfg
 
             target = capture_window_identity_fast() if self._enable_hw_io else WindowSnapshot()
-            self.post_paste_observer.cancel(flush_for_target=target if self._enable_hw_io else None)
             # Skip workspace/UIA context extraction when neither active ASR nor external polisher consumes it
             active_eng = self.asr.current_engine_name or cfg.asr.engine
             needs_context = (active_eng != "x_asr") or cfg.polish.context_enabled
@@ -1098,8 +1114,6 @@ class DictationController:
             if delivery.pasted:
                 hud_kind, hud_msg = "done", ""
                 hist_note = ""
-                if self._enable_hw_io:
-                    self.post_paste_observer.schedule(sess.take_id, sess.target, delivery.delivered_text or final_text)
             elif delivery.kept_in_clipboard:
                 if delivery.reason == "uipi_elevated":
                     hud_kind, hud_msg = "copied", "管理员窗口限制，已复制，请 Ctrl+V"

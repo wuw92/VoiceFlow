@@ -349,7 +349,7 @@ def _get_uia_worker() -> _UiaContextWorker:
 def warm_uia_async() -> None:
     """Pre-initialize COM UIA typelib on the STA worker in background so Take 1 never misses the 160ms budget."""
     w = _get_uia_worker()
-    # Priority 2 ensures startup warmup yields to live dictation (priority 0) and learner probes (priority 1)
+    # Priority 2 ensures startup warmup yields to live dictation (priority 0)
     try:
         w._req_q.put_nowait((2, next(w._seq), 0, 0, time.monotonic() + 5.0, threading.Event(), []))
     except Exception:
@@ -368,13 +368,6 @@ def capture_window_identity_fast() -> WindowSnapshot:
         caret_text="",
         is_elevated=elevated,
     )
-
-
-def read_caret_window_text(target_hwnd: int, target_pid: int, *, timeout: float = 0.14) -> str:
-    """Read bounded caret-adjacent text from a specific non-elevated window via the shared STA UIA worker."""
-    if not target_hwnd or not target_pid:
-        return ""
-    return _get_uia_worker().read_context(target_hwnd, target_pid, timeout=timeout, priority=1)
 
 
 def enrich_snapshot_with_uia(snap: WindowSnapshot, *, timeout: float = 0.16) -> WindowSnapshot:

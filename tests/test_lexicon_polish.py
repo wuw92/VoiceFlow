@@ -448,49 +448,32 @@ def test_ephemeral_workspace_context_extracts_title_caret_dir_and_git_branch(tmp
     assert "窗口标题:" in formatted_ctx and "光标附近: calling SileroOnnxVad" in formatted_ctx
 
 
-def test_passive_correction_learner_diff_promotion_auto_badge_and_rejection(tmp_path):
-    """Track 1: Diff precision, 2-take promotion, auto badge provenance, and permanent deletion opt-out."""
-    from voiceflow.lexicon.learner import PassiveCorrectionLearner, extract_correction_candidates
-
-    # 1) High-precision diff gates
-    assert extract_correction_candidates("今天测一下微流性能", "今天测一下VoiceFlow性能") == [("微流", "VoiceFlow")]
-    assert extract_correction_candidates("检查一下 FastAP 路由", "检查一下 FastAPI 路由") == [("FastAP", "FastAPI")]
-    # Multi-char CJK homophone substitution
-    assert extract_correction_candidates("我去查一下菲叔文档", "我去查一下飞书文档") == [("菲叔", "飞书")]
-
-    # Semantic rewrites, stopwords, digits, and unrelated edits MUST be rejected
-    assert extract_correction_candidates("因为今天下雨了", "所以今天下雨了") == []
-    assert extract_correction_candidates("请打开这个窗口", "请关闭这个窗口") == []
-    assert extract_correction_candidates("监听端口 8080 测试", "监听端口 9090 测试") == []
-    assert extract_correction_candidates("今天天气不错", "完全删除换成了另一段毫无关系的话语") == []
-
-    # 2) Stateful 2-occurrence promotion (including cross-sentence 1-char CJK homophone intersection!)
+def test_lexicon_upsert_hotword_alias_merge_and_immediate_correction(tmp_path):
+    """Explicit correction learning upserts `primary | alias`, merges aliases, preserves blacklists, and applies immediately."""
     store = LexiconStore(hotwords_path=tmp_path / "hotwords.txt", rules_path=tmp_path / "rules.txt")
-    learner = PassiveCorrectionLearner(store, state_path=tmp_path / "learned_state.json", min_occurrences=2)
 
-    assert learner.observe_edit("c1", "我去查一下非书文档", "我去查一下飞书文档") == []
-    assert learner.observe_edit("c2", "打开非书发个消息", "打开飞书发个消息") == ["飞书"]
-    assert "飞书" in store.list_hotwords() and "飞书" in learner.auto_learned_keys()
-    assert "下飞" not in store.list_hotwords() and "开飞" not in store.list_hotwords()
-    # Rejecting promoted term must not leave orphan cross-word bigrams ('到飞') able to promote on future edits
-    learner.replace_hotwords([])
-    assert learner.observe_edit("c3", "发到非书群里", "发到飞书群里") == []
-    assert learner.observe_edit("c4", "发到非书群里", "发到飞书群里") == []
-    assert "到飞" not in store.list_hotwords() and "飞书" not in store.list_hotwords()
+    # 1) First correction creates `VoiceFlow | voicecode` and immediately corrects subsequent dictation
+    changed, entry = store.upsert_hotword("VoiceFlow", alias="voicecode")
+    assert changed is True and entry == "VoiceFlow | voicecode"
+    assert store.list_hotwords() == ["VoiceFlow | voicecode"]
+    corrected, _ = store.apply("sync voicecode to latest")
+    assert "VoiceFlow" in corrected
 
-    assert learner.observe_edit("t1", "今天测一下微流性能", "今天测一下VoiceFlow性能") == []
-    assert learner.observe_edit("t1", "今天测一下微流性能", "今天测一下VoiceFlow性能") == []  # Same take ignored
-    assert "VoiceFlow" not in store.list_hotwords()
+    # 2) Second correction with another misrecognition merges alias onto the same line
+    changed2, entry2 = store.upsert_hotword("VoiceFlow", alias="微流")
+    assert changed2 is True and entry2 == "VoiceFlow | voicecode | 微流"
+    assert store.list_hotwords() == ["VoiceFlow | voicecode | 微流"]
 
-    promoted = learner.observe_edit("t2", "明天演示微流界面", "明天演示VoiceFlow界面")
-    assert promoted == ["VoiceFlow"]
-    assert {"text": "VoiceFlow", "auto": True} in learner.list_hotword_items()
+    # 3) Duplicate alias (case-insensitive) is a no-op
+    changed3, entry3 = store.upsert_hotword("voiceflow", alias="VOICECODE")
+    assert changed3 is False and entry3 == "VoiceFlow | voicecode | 微流"
 
-    # Deleting via replace_hotwords marks removed terms rejected; manual re-add clears auto & rejection
-    assert learner.replace_hotwords([]) == []
-    assert learner.observe_edit("t3", "继续微流测试", "继续VoiceFlow测试") == []
-    assert learner.observe_edit("t4", "再次微流测试", "再次VoiceFlow测试") == []
-    assert "VoiceFlow" not in store.list_hotwords()
+    # 4) Manual add_hotword with `|` syntax merges cleanly rather than duplicating primary
+    assert store.add_hotword("VoiceFlow | 语音流") is True
+    assert "VoiceFlow | voicecode | 微流 | 语音流" in store.list_hotwords()
+    assert sum(1 for w in store.list_hotwords() if w.startswith("VoiceFlow")) == 1
 
-    assert learner.add_manual_hotword("VoiceFlow") == [{"text": "VoiceFlow", "auto": False}]
-    assert "voiceflow" not in learner.auto_learned_keys()
+    # 5) Existing blacklist suffix (`~~~`) is preserved when merging a new alias
+    store.save_hotwords(["飞书 | 非书 ~~~ 飞速"])
+    changed4, entry4 = store.upsert_hotword("飞书", alias="菲叔")
+    assert changed4 is True and entry4 == "飞书 | 非书 | 菲叔 ~~~ 飞速"

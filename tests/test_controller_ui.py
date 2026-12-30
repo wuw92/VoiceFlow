@@ -599,21 +599,48 @@ def test_oss_privacy_key_isolation_and_masked_web_state(tmp_path, monkeypatch):
         ctl.stop()
 
 
-def test_controller_learner_flush_on_next_dictation_in_same_window(tmp_path):
-    """Next dictation in the same window within 60s triggers final observation for pending edit."""
-    observed = []
-    ev = threading.Event()
+def test_settings_web_history_select_to_fix_learns_hotword_alias(tmp_path):
+    """Select-to-Fix POST /api/history/correct updates history in-place, learns `right | wrong` in 1 shot, and rejects 1-char edits."""
+    from voiceflow.storage.history import HistoryItem
 
     ctl = DictationController(cfg=AppConfig(), models_dir=tmp_path / "m", enable_hw_io=False)
-    ctl.post_paste_observer._read_caret = lambda hwnd, pid, timeout=0.14: "今天测一下VoiceFlow性能"
-    ctl.learner.observe_edit = lambda tid, d, a: (observed.append((tid, d, a)), ev.set()) or []
+    ctl.history.add(HistoryItem(
+        take_id="take-fix-1",
+        timestamp=time.time(),
+        raw_text="sync voicecode to latest",
+        final_text="sync voicecode to latest",
+        app_name="github.exe",
+        duration_sec=2.0,
+        total_ms=120.0,
+        pasted=True,
+    ))
+    web = SettingsWebServer(ctl)
     try:
-        target = WindowSnapshot(hwnd=12345, pid=6789, app_name="code.exe", window_title="app.py", is_elevated=False)
-        ctl.post_paste_observer.schedule("take-1", target, "今天测一下微流性能")
-        ctl.post_paste_observer.cancel(flush_for_target=target)
-        assert ev.wait(timeout=2.0)
-        assert observed == [("take-1", "今天测一下微流性能", "今天测一下VoiceFlow性能")]
+        url = web.start()
+
+        def _post(path, payload):
+            req = urllib.request.Request(
+                url + path.lstrip("/"),
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"X-Session-Token": web.token, "Content-Type": "application/json"},
+                method="POST",
+            )
+            return json.loads(urllib.request.urlopen(req, timeout=3).read().decode("utf-8"))
+
+        res = _post("/api/history/correct", {"take_id": "take-fix-1", "wrong": "voicecode", "right": "VoiceFlow"})
+        assert res["ok"] is True
+        assert res["entry"] == "VoiceFlow | voicecode"
+        assert res["changed"] is True
+        assert res["history"][0]["final_text"] == "sync VoiceFlow to latest"
+        assert {"text": "VoiceFlow | voicecode"} in res["hotword_items"]
+        assert "VoiceFlow | voicecode" in ctl.lexicon.list_hotwords()
+
+        # Single-char replacement rejected so 1-char tokens cannot pollute hotwords.txt
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            _post("/api/history/correct", {"take_id": "take-fix-1", "wrong": "非", "right": "飞"})
+        assert exc.value.code == 400
     finally:
+        web.stop()
         ctl.stop()
 
 

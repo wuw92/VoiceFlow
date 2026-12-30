@@ -123,6 +123,37 @@ class RecentHistory:
             self._version += 1
             self._persist_locked()
 
+    def replace_text(self, take_id: str, wrong: str, right: str) -> Optional[HistoryItem]:
+        """Replace occurrences of `wrong` with `right` in the matching history item's final_text."""
+        tid = (take_id or "").strip()
+        if not tid or not wrong or not right:
+            return None
+        with self._lock:
+            items = list(self._items)
+            for idx, item in enumerate(items):
+                if item.take_id != tid:
+                    continue
+                new_text = item.final_text.replace(wrong, right) if wrong in item.final_text else item.final_text
+                if new_text == item.final_text:
+                    return item
+                updated = HistoryItem(
+                    take_id=item.take_id,
+                    timestamp=item.timestamp,
+                    raw_text=item.raw_text,
+                    final_text=new_text,
+                    app_name=item.app_name,
+                    duration_sec=item.duration_sec,
+                    total_ms=item.total_ms,
+                    pasted=item.pasted,
+                    note=item.note,
+                )
+                items[idx] = updated
+                self._items = deque(items, maxlen=self._items.maxlen)
+                self._version += 1
+                self._persist_locked()
+                return updated
+        return None
+
     def list_items(self) -> List[Dict[str, Any]]:
         with self._lock:
             return [i.to_dict() for i in self._items]

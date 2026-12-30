@@ -87,6 +87,18 @@ def test_lexicon_alias_guardrails_and_speculative_polisher(tmp_path):
     assert ok_neg is False and r_neg == "negation_dropped" and out_neg == "不要删除生产数据库"
     ok_num, _, r_num = validate_polished_output("请连接端口 6016 测试", "请连接端口测试")
     assert ok_num is False and r_num == "digits_mutated"
+    # Anti-translation guardrail: never let polisher translate English terms into Chinese, while allowing spelling merges
+    ok_en, out_en, r_en = validate_polished_output(
+        "这里面有点多余，我们再floating直接设置不就好了吗？",
+        "这里面有点多余，我们直接设置浮动不就好了吗？",
+    )
+    assert ok_en is False and r_en == "english_translated" and "floating" in out_en
+    ok_en2, _, r_en2 = validate_polished_output("我们用 cache 和 PR 验证", "我们用缓存和 PR 验证")
+    assert ok_en2 is False and r_en2 == "english_translated"
+    ok_merge, out_merge, r_merge = validate_polished_output("这个 power sharp 导致 token 的 usage", "这个 PowerShell 导致 token 的 usage")
+    assert ok_merge is True and r_merge == "ok" and "PowerShell" in out_merge
+    ok_ok, _, r_ok = validate_polished_output("OK，我觉得这个方案很不错。", "我觉得这个方案很不错。")
+    assert ok_ok is True and r_ok == "ok"
 
     # SpeculativePolisher hits speculative pause cache (~0ms release wait)
     provider_calls = []

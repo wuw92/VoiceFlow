@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 import re
-from typing import Tuple
+from typing import List, Tuple
 
 # Strip control tokens like /sil, <|zh|>, <|EMO_UNKNOWN|>, [noise]
 _CTRL_TOKEN_RE = re.compile(r"(?:<\|[^|>]{1,32}\|>|/sil\b|\[(?:sil|noise|blank|unk)\])", re.IGNORECASE)
@@ -221,6 +222,65 @@ def needs_llm_polish(text: str, *, max_clean_chars: int = 80) -> Tuple[bool, str
     return False, "clean_tier0_bypass"
 
 
+_EN_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.\-+]*")
+_EN_FILLER_WORDS = frozenset({"ok", "okay", "um", "uh", "er", "ah", "oh", "hmm", "yeah", "yes", "no"})
+
+
+def _extract_meaningful_en_tokens(text: str) -> List[Tuple[str, int, int]]:
+    """Return [(lower_token, start, end)] for real English words/acronyms (excluding spoken fillers)."""
+    out: List[Tuple[str, int, int]] = []
+    for m in _EN_WORD_RE.finditer(text):
+        raw = m.group(0)
+        low = raw.lower()
+        if low in _EN_FILLER_WORDS:
+            continue
+        if len(raw) >= 3 or (len(raw) == 2 and raw.isupper() and raw.isalpha()):
+            out.append((low, m.start(), m.end()))
+    return out
+
+
+def _english_token_translated(raw: str, out: str) -> bool:
+    """Detect when LLM translated real English term(s) into Chinese instead of preserving English."""
+    raw_en = _extract_meaningful_en_tokens(raw)
+    if not raw_en:
+        return False
+    out_en_items = _extract_meaningful_en_tokens(out)
+    out_en = [t for t, _, _ in out_en_items]
+    if len(out_en) >= len(raw_en):
+        return False
+
+    def _matches_any(tok: str, pool: List[str]) -> bool:
+        for cand in pool:
+            if tok in cand or cand in tok:
+                return True
+            if SequenceMatcher(None, tok, cand).ratio() >= 0.45:
+                return True
+        return False
+
+    uncovered = 0
+    for idx, (tok, start, end) in enumerate(raw_en):
+        if _matches_any(tok, out_en):
+            continue
+        # Allow adjacent split English tokens merged into one term (e.g. 'power sharp' -> 'PowerShell')
+        merged_ok = False
+        if idx > 0 and re.fullmatch(r"\s*", raw[raw_en[idx - 1][2] : start]):
+            merged = raw_en[idx - 1][0] + tok
+            if any(SequenceMatcher(None, merged, o).ratio() >= 0.50 for o in out_en):
+                merged_ok = True
+        if not merged_ok and idx + 1 < len(raw_en) and re.fullmatch(r"\s*", raw[end : raw_en[idx + 1][1]]):
+            merged = tok + raw_en[idx + 1][0]
+            if any(SequenceMatcher(None, merged, o).ratio() >= 0.50 for o in out_en):
+                merged_ok = True
+        if not merged_ok:
+            uncovered += 1
+
+    if uncovered == 0:
+        return False
+    raw_pool = [t for t, _, _ in raw_en]
+    unmatched_new_en = sum(1 for o in out_en if not _matches_any(o, raw_pool))
+    return uncovered > unmatched_new_en
+
+
 def _char_bigrams(s: str) -> set[str]:
     norm = re.sub(r"[\s，,。！？、；：\"'‘’“”（）()\[\]\-—…·]", "", s.lower())
     if len(norm) < 2:
@@ -259,6 +319,10 @@ def validate_polished_output(raw_text: str, polished_text: str) -> Tuple[bool, s
     raw_nums = _ALL_DIGIT_RE.findall(raw)
     if raw_nums and _ALL_DIGIT_RE.findall(out) != raw_nums:
         return False, fallback, "digits_mutated"
+
+    # Never allow polisher to translate embedded English technical words into Chinese (e.g. 'floating' -> '浮动')
+    if _english_token_translated(raw, out):
+        return False, fallback, "english_translated"
 
     # Bigram/token retention check prevents topic drift on both short and long text
     b_raw = _char_bigrams(raw)

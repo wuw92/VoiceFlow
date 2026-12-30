@@ -35,10 +35,11 @@ _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _TOKEN_QUERY = 0x0008
 _TOKEN_ELEVATION = 20
 _ERROR_ACCESS_DENIED = 5
-_VK_CONTROL = 0x11
+_VK_CONTROL = 0xA2  # Explicit VK_LCONTROL for deterministic Chromium/WebView2/IME shortcut handling
 _VK_V = 0x56
 _VK_MENU_MASK = 0xE8
 _KEYEVENTF_KEYUP = 0x0002
+_HWND_MESSAGE = wintypes.HWND(-3)
 _INTERFERING_MOD_VKS: Tuple[int, ...] = (
     0xA4,  # VK_LMENU
     0xA5,  # VK_RMENU
@@ -283,7 +284,7 @@ class _UiaContextWorker:
         while True:
             _prio, _seq, target_hwnd, target_pid, deadline, ev, box = self._req_q.get()
             text = ""
-            if time.monotonic() < deadline and self._ensure_uia():
+            if time.monotonic() < deadline and self._ensure_uia() and (target_hwnd or target_pid):
                 uia = self._uia
                 uia_mod = self._uia_mod
                 try:
@@ -341,6 +342,16 @@ def _get_uia_worker() -> _UiaContextWorker:
         if _UIA_WORKER is None:
             _UIA_WORKER = _UiaContextWorker()
         return _UIA_WORKER
+
+
+def warm_uia_async() -> None:
+    """Pre-initialize COM UIA typelib on the STA worker in background so Take 1 never misses the 160ms budget."""
+    w = _get_uia_worker()
+    # Priority 2 ensures startup warmup yields to live dictation (priority 0) and learner probes (priority 1)
+    try:
+        w._req_q.put_nowait((2, next(w._seq), 0, 0, time.monotonic() + 5.0, threading.Event(), []))
+    except Exception:
+        pass
 
 
 def capture_window_identity_fast() -> WindowSnapshot:
@@ -424,6 +435,8 @@ class _INPUT(ctypes.Structure):
 
 _U32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
 _U32.SendInput.restype = wintypes.UINT
+_U32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
+_U32.MapVirtualKeyW.restype = wintypes.UINT
 _U32.CreateWindowExW.argtypes = [
     wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
     ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -446,7 +459,8 @@ def _get_clip_owner_hwnd() -> Optional[int]:
     _CLIP_OWNER_HWND = None
     try:
         hinst = _K32.GetModuleHandleW(None)
-        hwnd = _U32.CreateWindowExW(0, "STATIC", "VFClipOwner", 0, 0, 0, 0, 0, None, None, hinst, None)
+        # HWND_MESSAGE creates a message-only window outside desktop Z-order that never stalls top-level broadcasts
+        hwnd = _U32.CreateWindowExW(0, "STATIC", "VFClipOwner", 0, 0, 0, 0, 0, _HWND_MESSAGE, None, hinst, None)
         if hwnd:
             _CLIP_OWNER_HWND = int(hwnd)
             return _CLIP_OWNER_HWND
@@ -563,18 +577,42 @@ def _build_ctrl_v_key_spec(held_interfering_vks: List[int]) -> List[Tuple[int, i
     return spec
 
 
-def _send_ctrl_v(held_interfering_vks: Optional[List[int]] = None) -> bool:
-    """Inject a clean Ctrl+V via SendInput (releasing any still-held Alt/Shift/Win) and verify acceptance."""
-    held = _get_held_interfering_modifiers() if held_interfering_vks is None else list(held_interfering_vks)
-    spec = _build_ctrl_v_key_spec(held)
+def _send_key_events(spec: List[Tuple[int, int]]) -> bool:
+    if not spec:
+        return True
     n = len(spec)
     events = (_INPUT * n)()
     for i, (vk, flags) in enumerate(spec):
         events[i].type = 1  # INPUT_KEYBOARD
         events[i].union.ki.wVk = vk
+        try:
+            events[i].union.ki.wScan = int(_U32.MapVirtualKeyW(vk, 0)) & 0xFFFF
+        except Exception:
+            events[i].union.ki.wScan = 0
         events[i].union.ki.dwFlags = flags
-    sent = int(_U32.SendInput(n, events, ctypes.sizeof(_INPUT)))
-    return sent == n
+    return int(_U32.SendInput(n, events, ctypes.sizeof(_INPUT))) == n
+
+
+def _send_ctrl_v(held_interfering_vks: Optional[List[int]] = None) -> bool:
+    """Inject a hardware-scancode Ctrl+V with brief hold pacing so Chromium/WebView2/IME never drops first paste."""
+    held = _get_held_interfering_modifiers() if held_interfering_vks is None else list(held_interfering_vks)
+    spec = _build_ctrl_v_key_spec(held)
+    pre = spec[:-4]
+    ctrl_down, v_down, v_up, ctrl_up = spec[-4:]
+    if pre:
+        if not _send_key_events(pre):
+            return False
+        time.sleep(0.01)
+    if not _send_key_events([ctrl_down]):
+        return False
+    try:
+        time.sleep(0.012)
+        if not _send_key_events([v_down, v_up]):
+            return False
+        time.sleep(0.012)
+    finally:
+        ctrl_up_ok = _send_key_events([ctrl_up])
+    return ctrl_up_ok
 
 
 class ClipboardPasteDeliverer:
@@ -588,7 +626,7 @@ class ClipboardPasteDeliverer:
 
     def __init__(
         self,
-        restore_delay_sec: float = 0.30,
+        restore_delay_sec: float = 0.60,
         *,
         is_recording: Optional[Callable[[], bool]] = None,
     ):
@@ -637,6 +675,9 @@ class ClipboardPasteDeliverer:
 
             if not set_clipboard_text(formatted):
                 return DeliveryResult(ok=False, pasted=False, kept_in_clipboard=False, reason="clipboard_busy")
+
+            # Brief settle after CloseClipboard so clipboard listeners & cross-process sync finish before Ctrl+V
+            time.sleep(0.02)
 
             # Wait briefly for any Alt/Shift/Win still held from a combo hotkey so Ctrl+V is never
             # corrupted into Ctrl+Alt+V / Ctrl+Shift+V / Ctrl+Win+V.

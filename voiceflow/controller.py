@@ -44,6 +44,7 @@ from voiceflow.platform.win32 import (
     enrich_snapshot_with_uia,
     set_clipboard_text,
     set_windows_autostart,
+    warm_uia_async,
 )
 from voiceflow.platform.workspace_context import extract_workspace_terms, format_asr_context
 from voiceflow.polish.polisher import SessionPolisher
@@ -406,6 +407,8 @@ class DictationController:
                 is_busy_for_esc=self._esc_busy.is_set,  # Lock-free! Never blocks Win32 hook!
             )
             self._hotkey.start()
+            if cfg.asr.engine != "x_asr" or cfg.polish.context_enabled:
+                warm_uia_async()
 
         self.lexicon.start_watching()
         self._reconcile_components(force_cfg=cfg)

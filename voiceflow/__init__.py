@@ -4,7 +4,7 @@
 import os
 from pathlib import Path
 
-__version__ = "1.0.8"
+__version__ = "1.0.9"
 
 
 def _resolve_path_env(name: str, default: Path) -> Path:

@@ -20,6 +20,15 @@ def _is_remote_audio_device(name: str) -> bool:
     return "remote audio" in (name or "").lower()
 
 
+def _refresh_portaudio() -> None:
+    """Re-initialize PortAudio to refresh cached Windows device/GUID tables after RDP reconnect or hot-plug."""
+    term = getattr(sd, "_terminate", None)
+    init = getattr(sd, "_initialize", None)
+    if callable(term) and callable(init):
+        term()
+        init()
+
+
 def select_active_mono(indata: np.ndarray, *, preferred_ch: int = 0) -> tuple[np.ndarray, int]:
     """
     Extract mono float32 audio with AC-RMS active-channel latching.
@@ -172,32 +181,42 @@ class AudioCapture:
             pass
         return None
 
-    def _resolve_device(self) -> Optional[int]:
+    def _resolve_device_candidates(self) -> list[Optional[int]]:
+        """Return ordered PortAudio device indices to try (preferring DirectSound for RDP with MME/default fallback)."""
         if not self._device_name:
             try:
                 cur = sd.query_devices(None, kind="input")
                 if isinstance(cur, dict):
                     ds_idx = self._prefer_directsound_for_rdp(str(cur.get("name", "")).strip().lower())
                     if ds_idx is not None:
-                        return ds_idx
+                        return [ds_idx, None]
             except Exception:
                 pass
-            return None
+            return [None]
+
         needle = self._device_name.lower()
         try:
             first_match: Optional[int] = None
+            ds_match: Optional[int] = None
             for idx, dev in enumerate(sd.query_devices()):
                 if dev.get("max_input_channels", 0) > 0 and needle in str(dev.get("name", "")).lower():
                     if first_match is None:
                         first_match = idx
-                    if _is_remote_audio_device(str(dev.get("name", ""))):
+                    if ds_match is None and _is_remote_audio_device(str(dev.get("name", ""))):
                         api = str(sd.query_hostapis(dev["hostapi"]).get("name", "")).lower()
                         if "directsound" in api:
-                            return idx
-            return first_match
+                            ds_match = idx
+            cands: list[Optional[int]] = []
+            for idx in (ds_match, first_match):
+                if idx is not None and idx not in cands:
+                    cands.append(idx)
+            return cands or [None]
         except Exception as e:
             logger.warning(f"[AudioCapture] device lookup failed: {e}")
-        return None
+        return [None]
+
+    def _resolve_device(self) -> Optional[int]:
+        return self._resolve_device_candidates()[0]
 
     def _on_stream_finished(self) -> None:
         with self._lock:
@@ -211,11 +230,7 @@ class AudioCapture:
                 self._active_q = None
         logger.warning("[AudioCapture] Input stream finished unexpectedly (device disconnected?)")
 
-    def start(self) -> bool:
-        if self.is_healthy():
-            return True
-        self.stop()
-        dev_idx = self._resolve_device()
+    def _try_open_device(self, dev_idx: Optional[int]) -> bool:
         dev_info: dict = {}
         try:
             queried = sd.query_devices(dev_idx, kind="input")
@@ -259,7 +274,31 @@ class AudioCapture:
                             stream.close()
                         except Exception:
                             pass
-                    logger.warning(f"[AudioCapture] Open stream at {rate}Hz ch={ch} failed: {e}")
+                    logger.warning(f"[AudioCapture] Open stream at {rate}Hz ch={ch} (dev={dev_idx}) failed: {e}")
+        return False
+
+    def start(self) -> bool:
+        if self.is_healthy():
+            return True
+        self.stop()
+
+        for dev_idx in self._resolve_device_candidates():
+            if self._try_open_device(dev_idx):
+                return True
+
+        # Stale PortAudio device/GUID table (e.g. after RDP reconnect DSERR_NODRIVER or USB/BT hot-plug): refresh once.
+        try:
+            _refresh_portaudio()
+            logger.info("[AudioCapture] Refreshed PortAudio device table after open failure; retrying")
+        except Exception as e:
+            logger.warning(f"[AudioCapture] PortAudio refresh failed: {e}")
+            logger.error("[AudioCapture] Failed to open microphone at both 16kHz and 48kHz")
+            return False
+
+        for dev_idx in self._resolve_device_candidates():
+            if self._try_open_device(dev_idx):
+                return True
+
         logger.error("[AudioCapture] Failed to open microphone at both 16kHz and 48kHz")
         return False
 

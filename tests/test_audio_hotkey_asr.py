@@ -830,7 +830,7 @@ def test_back_to_back_injected_keyup_rdp_keepalive_and_vad_silence_trim(monkeypa
     res = deliv.deliver("hello", win32_mod.WindowSnapshot(hwnd=100, pid=200, app_name="code.exe"))
     assert res.pasted is True and seen_timeouts == [0.0]
 
-    # 3) RDP Remote Audio extends warm-hold to 300s and tolerates 3s silence callback jitter
+    # 3) RDP Remote Audio extends warm-hold to 300s, tolerates 3s jitter, falls back from stale DirectSound, and refreshes PortAudio
     cap = AudioCapture(idle_release_sec=30.0)
     cap._stream = SimpleNamespace(active=True)
     cap._running = True
@@ -841,6 +841,49 @@ def test_back_to_back_injected_keyup_rdp_keepalive_and_vad_silence_trim(monkeypa
     cap._resolved_device_name = "USB Microphone"
     assert cap._effective_idle_release_sec() == 30.0
     assert cap.is_healthy(max_stale_sec=2.0) is False
+
+    # 3b) DirectSound DSERR_NODRIVER falls back to default MME (None), and stale PortAudio table recovers via refresh
+    import voiceflow.audio.capture as cap_mod
+    opened_devs = []
+    refreshed = {"n": 0}
+
+    class OkStream:
+        active = False
+        def start(self): self.active = True
+        def stop(self): self.active = False
+        def close(self): pass
+
+    fake_devs = [
+        {"name": "Remote Audio", "max_input_channels": 2, "hostapi": 0},
+        {"name": "Remote Audio", "max_input_channels": 2, "hostapi": 1},
+    ]
+    monkeypatch.setattr("sounddevice.query_devices", lambda dev=None, kind=None: fake_devs if dev is None and kind is None else fake_devs[0 if dev is None else dev])
+    monkeypatch.setattr("sounddevice.query_hostapis", lambda idx: {"name": "MME" if idx == 0 else "Windows DirectSound"})
+    monkeypatch.setattr(cap_mod, "_refresh_portaudio", lambda: refreshed.__setitem__("n", refreshed["n"] + 1))
+
+    # Case A: DirectSound (dev=1) raises DSERR_NODRIVER, default MME (None) succeeds immediately without refresh
+    def _fail_ds(*, device, **kw):
+        opened_devs.append(device)
+        if device == 1:
+            raise RuntimeError("DirectSound error -2005401480")
+        return OkStream()
+
+    monkeypatch.setattr("sounddevice.InputStream", _fail_ds)
+    cap_fb = AudioCapture()
+    assert cap_fb.start() is True
+    assert 1 in opened_devs and None in opened_devs and refreshed["n"] == 0
+    cap_fb.stop()
+
+    # Case B: All devices fail until PortAudio refreshes once, then DirectSound succeeds
+    def _succeed_after_refresh(*, device, **kw):
+        if refreshed["n"] == 0:
+            raise RuntimeError("stale PortAudio table")
+        return OkStream()
+
+    monkeypatch.setattr("sounddevice.InputStream", _succeed_after_refresh)
+    cap_rf = AudioCapture()
+    assert cap_rf.start() is True and refreshed["n"] == 1
+    cap_rf.stop()
 
     # 4) VadSegmenter trims pure leading/trailing silence while retaining ~128ms padding
     class PatternVad:

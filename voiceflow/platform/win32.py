@@ -6,6 +6,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
+import itertools
 import os
 from pathlib import Path
 import queue
@@ -199,16 +200,17 @@ class _UiaContextWorker:
     """
 
     def __init__(self):
-        self._req_q: "queue.Queue[Tuple[int, int, float, threading.Event, List[str]]]" = queue.Queue()
+        self._seq = itertools.count()
+        self._req_q: "queue.PriorityQueue[Tuple[int, int, int, int, float, threading.Event, List[str]]]" = queue.PriorityQueue()
         self._thread = threading.Thread(target=self._loop, daemon=True, name="vf-uia-com")
         self._thread.start()
 
-    def read_context(self, target_hwnd: int, target_pid: int, timeout: float = 0.16) -> str:
+    def read_context(self, target_hwnd: int, target_pid: int, timeout: float = 0.16, *, priority: int = 0) -> str:
         ev = threading.Event()
         box: List[str] = []
         deadline = time.monotonic() + timeout
         try:
-            self._req_q.put_nowait((target_hwnd, target_pid, deadline, ev, box))
+            self._req_q.put_nowait((int(priority), next(self._seq), target_hwnd, target_pid, deadline, ev, box))
         except Exception:
             return ""
         if ev.wait(timeout=timeout) and box:
@@ -236,7 +238,7 @@ class _UiaContextWorker:
             ep_end = 1
 
         while True:
-            target_hwnd, target_pid, deadline, ev, box = self._req_q.get()
+            _prio, _seq, target_hwnd, target_pid, deadline, ev, box = self._req_q.get()
             text = ""
             if time.monotonic() < deadline and uia is not None and uia_mod is not None:
                 try:
@@ -310,14 +312,14 @@ def read_caret_window_text(target_hwnd: int, target_pid: int, *, timeout: float 
     """Read bounded caret-adjacent text from a specific non-elevated window via the shared STA UIA worker."""
     if not target_hwnd or not target_pid:
         return ""
-    return _get_uia_worker().read_context(target_hwnd, target_pid, timeout=timeout)
+    return _get_uia_worker().read_context(target_hwnd, target_pid, timeout=timeout, priority=1)
 
 
 def enrich_snapshot_with_uia(snap: WindowSnapshot, *, timeout: float = 0.16) -> WindowSnapshot:
     """Asynchronously enrich a WindowSnapshot with caret-adjacent UIA text (verifying target hasn't switched)."""
     if snap.is_elevated or not snap.hwnd or not snap.pid:
         return snap
-    caret = _get_uia_worker().read_context(snap.hwnd, snap.pid, timeout=timeout)
+    caret = _get_uia_worker().read_context(snap.hwnd, snap.pid, timeout=timeout, priority=0)
     if not caret:
         return snap
     cur_hwnd, cur_pid, _, _ = get_foreground_window_info()
@@ -529,8 +531,14 @@ class ClipboardPasteDeliverer:
     - Preserves original text across rapid deliveries and checks sequence number WHILE holding clipboard open.
     """
 
-    def __init__(self, restore_delay_sec: float = 0.30):
+    def __init__(
+        self,
+        restore_delay_sec: float = 0.30,
+        *,
+        is_recording: Optional[Callable[[], bool]] = None,
+    ):
         self._restore_delay = restore_delay_sec
+        self._is_recording = is_recording
         self._gen = 0
         self._saved_orig_text: Optional[str] = None
         self._restore_pending = False
@@ -577,7 +585,9 @@ class ClipboardPasteDeliverer:
 
             # Wait briefly for any Alt/Shift/Win still held from a combo hotkey so Ctrl+V is never
             # corrupted into Ctrl+Alt+V / Ctrl+Shift+V / Ctrl+Win+V.
-            still_held = _wait_interfering_modifiers_released()
+            # Skip the 350ms wait when a back-to-back recording is already holding its trigger key.
+            wait_sec = 0.0 if (self._is_recording is not None and self._is_recording()) else 0.35
+            still_held = _wait_interfering_modifiers_released(timeout_sec=wait_sec)
 
             # Re-verify foreground identity right before SendInput!
             safe_now, reason_now = self.check_safe_paste(target)

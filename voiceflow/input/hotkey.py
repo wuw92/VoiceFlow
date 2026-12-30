@@ -21,6 +21,8 @@ from voiceflow.logging_setup import logger
 
 _VK_MENU_MASK = 0xE8
 _KEYEVENTF_KEYUP = 0x0002
+_LLKHF_INJECTED = 0x10
+_LLMHF_INJECTED = 0x01
 _MENU_MOD_VKS = frozenset({0xA4, 0xA5, 0x5B, 0x5C})
 
 _WM_KEYDOWN = 0x0100
@@ -315,6 +317,11 @@ class HotkeyManager:
         if self._is_suspended():
             return True
 
+        # Ignore synthetic SendInput/keybd_event traffic (e.g. Ctrl+V, modifier KEYUPs, vkE8 masks)
+        # so an earlier take's paste can never interrupt or desync a back-to-back recording.
+        if int(getattr(data, "flags", 0)) & _LLKHF_INJECTED:
+            return True
+
         vk = int(getattr(data, "vkCode", 0))
         if vk == _VK_MENU_MASK:
             return True
@@ -422,6 +429,8 @@ class HotkeyManager:
 
     def _mouse_event_filter(self, msg, data):
         if self._is_suspended():
+            return True
+        if int(getattr(data, "flags", 0)) & _LLMHF_INJECTED:
             return True
         if self._spec.input_type != "mouse" or msg not in (_WM_XBUTTONDOWN, _WM_XBUTTONUP):
             return True

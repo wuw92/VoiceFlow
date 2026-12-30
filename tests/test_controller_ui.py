@@ -829,3 +829,50 @@ def test_main_startup_ordering_tray_setup_and_early_activate(monkeypatch):
     # Early activate + missing assets must open Settings only once (not two browser tabs)
     assert order.count("web_open:") == 1
     assert "ctl_stop" in order and "mutex_release" in order
+
+
+def test_cross_window_delivery_does_not_block_on_earlier_slow_window(tmp_path):
+    """Slow pending take targeting window A must not stall delivery of a completed take targeting window B."""
+    from voiceflow.controller import DictationSession, _RuntimeSnapshot
+
+    cfg = merge_config_patch(AppConfig(), {"polish": {"enabled": False}, "ui": {"hud_enabled": False}})
+    ctl = DictationController(cfg=cfg, models_dir=tmp_path / "m", enable_hw_io=False)
+    try:
+        rt = _RuntimeSnapshot(cfg=cfg, provider=None)
+        s_a = DictationSession(
+            take_id="a", hud_gen=1, runtime=rt,
+            target=WindowSnapshot(hwnd=1001, pid=10, app_name="code.exe"),
+            asr_context="", audio_q=ctl._recording_session or __import__("queue").Queue(),
+            polisher=None, eval_allowed=False, eval_gen=0,
+        )
+        s_b = DictationSession(
+            take_id="b", hud_gen=2, runtime=rt,
+            target=WindowSnapshot(hwnd=2002, pid=20, app_name="notepad.exe"),
+            asr_context="", audio_q=__import__("queue").Queue(),
+            polisher=None, eval_allowed=False, eval_gen=0,
+        )
+        s_a2 = DictationSession(
+            take_id="a2", hud_gen=3, runtime=rt,
+            target=WindowSnapshot(hwnd=1001, pid=10, app_name="code.exe"),
+            asr_context="", audio_q=__import__("queue").Queue(),
+            polisher=None, eval_allowed=False, eval_gen=0,
+        )
+        with ctl._session_lock:
+            ctl._pending_sessions.extend([s_a, s_b, s_a2])
+
+        # Different window B proceeds immediately without waiting for A
+        t0 = time.perf_counter()
+        assert ctl._wait_for_delivery_turn(s_b) is True
+        assert (time.perf_counter() - t0) < 0.05
+
+        # Same window A2 waits until A finishes, then immediately proceeds
+        a2_done = threading.Event()
+        t_wait = threading.Thread(target=lambda: (ctl._wait_for_delivery_turn(s_a2) and a2_done.set()), daemon=True)
+        t_wait.start()
+        assert not a2_done.wait(timeout=0.08)
+        with ctl._delivery_cond:
+            ctl._pending_sessions.remove(s_a)
+            ctl._delivery_cond.notify_all()
+        assert a2_done.wait(timeout=1.0)
+    finally:
+        ctl.stop()

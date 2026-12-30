@@ -30,12 +30,12 @@ class AsrConfig:
     language: str = "auto"             # "auto" | "zh" | "en" | "ja" | "ko" | "yue"
     use_gpu: bool = False
     idle_unload_minutes: int = 0       # 0 = keep resident; >0 auto-unloads VRAM/RAM when idle
-    vad_min_seg_sec: float = 3.0
+    vad_min_seg_sec: float = 2.4
     vad_max_seg_sec: float = 9.0
     vad_silence_ms: int = 420
     vad_threshold: float = 0.5
     vad_hard_overlap: float = 0.6
-    vad_trailing_min_seg_sec: float = 3.0
+    vad_trailing_min_seg_sec: float = 2.4
     vad_trailing_silence_ms: int = 500
 
 
@@ -49,7 +49,7 @@ class PolishConfig:
     tier0_bypass: bool = True
     tier0_max_chars: int = 24
     speculative_pause_sec: float = 0.50
-    block_min_chars: int = 65
+    block_min_chars: int = 48
     context_enabled: bool = False      # Explicit opt-in for sending window/caret context externally
 
 
@@ -121,12 +121,12 @@ class AppConfig:
             language=str(a.get("language", "auto")) or "auto",
             use_gpu=bool(a["use_gpu"]) if "use_gpu" in a else auto_gpu,
             idle_unload_minutes=_clamp_i(a.get("idle_unload_minutes", auto_idle), 0, 120, auto_idle),
-            vad_min_seg_sec=_clamp_f(a.get("vad_min_seg_sec", 3.0), 1.5, 12.0, 3.0),
+            vad_min_seg_sec=_clamp_f(a.get("vad_min_seg_sec", 2.4), 1.5, 12.0, 2.4),
             vad_max_seg_sec=_clamp_f(a.get("vad_max_seg_sec", 9.0), 6.0, 30.0, 9.0),
             vad_silence_ms=_clamp_i(a.get("vad_silence_ms", 420), 200, 2000, 420),
             vad_threshold=_clamp_f(a.get("vad_threshold", 0.5), 0.1, 0.9, 0.5),
             vad_hard_overlap=_clamp_f(a.get("vad_hard_overlap", 0.6), 0.0, 2.0, 0.6),
-            vad_trailing_min_seg_sec=_clamp_f(a.get("vad_trailing_min_seg_sec", 3.0), 1.5, 12.0, 3.0),
+            vad_trailing_min_seg_sec=_clamp_f(a.get("vad_trailing_min_seg_sec", 2.4), 1.5, 12.0, 2.4),
             vad_trailing_silence_ms=_clamp_i(a.get("vad_trailing_silence_ms", 500), 250, 2500, 500),
         )
 
@@ -142,7 +142,7 @@ class AppConfig:
             tier0_bypass=bool(p.get("tier0_bypass", True)),
             tier0_max_chars=_clamp_i(p.get("tier0_max_chars", 24), 0, 80, 24),
             speculative_pause_sec=_clamp_f(p.get("speculative_pause_sec", 0.50), 0.25, 3.0, 0.50),
-            block_min_chars=_clamp_i(p.get("block_min_chars", 65), 25, 200, 65),
+            block_min_chars=_clamp_i(p.get("block_min_chars", 48), 25, 200, 48),
             context_enabled=bool(p.get("context_enabled", False)),
         )
 

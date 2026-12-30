@@ -50,7 +50,12 @@ def test_lexicon_alias_guardrails_and_speculative_polisher(tmp_path):
     assert trim_trailing_period("等等……") == "等等……"
     assert trim_trailing_period("无语。。") == "无语。。"
     assert needs_llm_polish("今天天气不错。")[0] is False
+    assert needs_llm_polish("当前的App和Remote保持了最新")[0] is False
+    assert needs_llm_polish("I missed anything.")[0] is False
+    assert needs_llm_polish("帮我看一下 fast api 路由")[0] is True
     assert needs_llm_polish("呃，今天这个 FastAPI 性能有点问题。")[0] is True
+    assert clean_disfluencies("当前的App和Remote保持了最新") == "当前的 App 和 Remote 保持了最新"
+    assert clean_disfluencies("这是第1句测试") == "这是第1句测试"
 
     ok_neg, out_neg, r_neg = validate_polished_output("不要删除生产数据库", "删除生产数据库")
     assert ok_neg is False and r_neg == "negation_dropped" and out_neg == "不要删除生产数据库"
@@ -89,6 +94,22 @@ def test_lexicon_alias_guardrails_and_speculative_polisher(tmp_path):
         out = pol.finalize()
         assert out.hit_speculative is True and out.wait_ms < 50.0
         assert out.final_text == "这个润色阶段还是有点慢。"
+
+        # Finished speculative block is reused even when a short clean trailing segment arrives at key release
+        provider_calls.clear()
+        pol2 = SessionPolisher(
+            FakeProvider(),
+            cfg,
+            executor=pool,
+            context_getter=lambda: "",
+            cancel_event=threading.Event(),
+        )
+        pol2.submit_segment("呃，这个润色阶段的等待时间还是有点偏长。")
+        time.sleep(0.36)
+        assert len(provider_calls) == 1
+        out2 = pol2.finalize(tail_segment="没有问题。")
+        assert out2.hit_speculative is True and len(provider_calls) == 1
+        assert "等待时间还是有点偏长" in out2.final_text and "没有问题" in out2.final_text
 
 
 def test_p1_numeric_lexicon_and_strict_guardrail_and_hotkey_repeat(tmp_path):
@@ -270,6 +291,7 @@ def test_openai_compat_provider_real_http_polish_and_dynamic_candidates():
         last_msgs = received_bodies[-1]["messages"]
         assert "VoiceFlow" in last_msgs[0]["content"]
         assert "HybridIndex" in last_msgs[1]["content"]
+        assert isinstance(received_bodies[-1].get("max_tokens"), int) and received_bodies[-1]["max_tokens"] >= 128
 
         mode["kind"] = "401"
         ok, msg = prov.test_connection()

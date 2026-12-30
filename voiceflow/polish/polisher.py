@@ -308,7 +308,7 @@ class SessionPolisher:
                 self._version += 1
 
             hit_spec = False
-            tail_future: Optional[Tuple[str, Future[Tuple[str, str]]]] = None
+            extra_futures: List[Tuple[str, Future[Tuple[str, str]]]] = []
             has_prior = len(self._block_futures) > 0
             prev_tail = self._last_raw_tail
 
@@ -320,37 +320,67 @@ class SessionPolisher:
                     and pending_text == self._spec_source_text
                 ):
                     hit_spec = True
-                    tail_future = (pending_text, self._spec_future)
+                    extra_futures.append((pending_text, self._spec_future))
+                elif (
+                    tail
+                    and self._spec_future is not None
+                    and self._spec_version == self._version - 1
+                    and self._spec_source_text
+                    and len(self._spec_source_text) >= 16
+                    and (self._spec_future.done() or len(self._spec_source_text) >= 24)
+                    and not _BROKEN_HEAD_RE.match(tail)
+                ):
+                    # Preserve already-finished/substantial speculative block instead of cancelling & re-polishing it;
+                    # only polish (or Tier-0 bypass) the small trailing segment.
+                    hit_spec = True
+                    extra_futures.append((self._spec_source_text, self._spec_future))
+                    tail_prev = self._spec_source_text[-32:]
+                    inline_tail = self._should_bypass_inline(tail, has_prior_block=True)
+                    if inline_tail is not None:
+                        f: Future[Tuple[str, str]] = Future()
+                        f.set_result(inline_tail)
+                        extra_futures.append((tail, f))
+                    else:
+                        t_cands = list(tail_candidates or [])
+                        try:
+                            extra_futures.append((
+                                tail,
+                                self._exec.submit(
+                                    self._run_polish_block, tail, t_cands, tail_prev, True, None, False
+                                ),
+                            ))
+                        except RuntimeError:
+                            f = Future()
+                            f.set_result((clean_disfluencies(tail), "bypass"))
+                            extra_futures.append((tail, f))
                 else:
                     if self._spec_cancel is not None:
                         self._spec_cancel.set()
                         self._spec_cancel = None
                     inline = self._should_bypass_inline(pending_text, has_prior_block=has_prior)
                     if inline is not None:
-                        f: Future[Tuple[str, str]] = Future()
+                        f = Future()
                         f.set_result(inline)
-                        tail_future = (pending_text, f)
+                        extra_futures.append((pending_text, f))
                     else:
                         cands = list(self._pending_candidates)
                         try:
-                            tail_future = (
+                            extra_futures.append((
                                 pending_text,
                                 self._exec.submit(
                                     self._run_polish_block, pending_text, cands, prev_tail, has_prior, None, False
                                 ),
-                            )
+                            ))
                         except RuntimeError:
                             f = Future()
                             f.set_result((clean_disfluencies(pending_text), "bypass"))
-                            tail_future = (pending_text, f)
+                            extra_futures.append((pending_text, f))
             else:
                 if self._spec_cancel is not None:
                     self._spec_cancel.set()
                     self._spec_cancel = None
 
-            all_futures = list(self._block_futures)
-            if tail_future is not None:
-                all_futures.append(tail_future)
+            all_futures = list(self._block_futures) + extra_futures
 
         parts_out: List[str] = []
         guardrail_reason = "ok"

@@ -86,6 +86,12 @@ class SileroOnnxVad:
 
     def speech_prob(self, frame_512: np.ndarray) -> float:
         x = np.ascontiguousarray(frame_512, dtype=np.float32).reshape(1, FRAME_SAMPLES)
+        # Gentle quiet-speech safeguard: prevent low-gain RDP/mic input (0.003..0.018 RMS) from dropping below VAD
+        # while leaving digital silence (<0.003) and normal speech (>=0.018) completely untouched.
+        frame_rms = float(np.sqrt(np.mean(x * x)))
+        if 0.003 <= frame_rms < 0.018:
+            gain = min(3.0, 0.025 / frame_rms)
+            x = np.clip(x * gain, -1.0, 1.0)
         if self._variant == "v5":
             inp = np.concatenate([self._context, x], axis=1)
             out, self._state = self._sess.run(None, {"input": inp, "state": self._state, "sr": self._sr})
@@ -256,6 +262,26 @@ class VadSegmenter:
         self._incoming_overlap_frames = 0
         self._rebuild_tail_state()
 
+    @staticmethod
+    def _trim_silence_frames(
+        frames: List[np.ndarray],
+        frame_speech: List[bool],
+        *,
+        allow_trim_head: bool,
+        pad_frames: int = 4,
+    ) -> np.ndarray:
+        """Strip pure leading/trailing silence (keeping ~128ms padding) to cut ASR encoder load & silence hallucinations."""
+        n = len(frames)
+        if n == 0:
+            return np.empty(0, dtype=np.float32)
+        first = next((i for i, s in enumerate(frame_speech) if s), None)
+        if first is None:
+            return np.concatenate(frames)
+        last = n - 1 - next(i for i, s in enumerate(reversed(frame_speech)) if s)
+        start = max(0, first - pad_frames) if allow_trim_head else 0
+        end = min(n, last + pad_frames + 1)
+        return np.concatenate(frames[start:end])
+
     def _consume_prefix(self, cut_frames: int, outgoing_overlap_frames: int) -> Optional[AudioSegment]:
         cut_frames = max(1, min(cut_frames, len(self._frames)))
         prefix_speech = sum(1 for s in self._frame_speech[:cut_frames] if s)
@@ -263,7 +289,11 @@ class VadSegmenter:
 
         seg: Optional[AudioSegment] = None
         if prefix_speech >= self._min_speech_frames:
-            pcm = np.concatenate(self._frames[:cut_frames])
+            pcm = self._trim_silence_frames(
+                self._frames[:cut_frames],
+                self._frame_speech[:cut_frames],
+                allow_trim_head=(self._incoming_overlap_frames == 0),
+            )
             seg = AudioSegment(samples=pcm, overlap_sec=incoming_ov_sec, has_speech=True)
             self._emitted_segments += 1
 
@@ -292,10 +322,13 @@ class VadSegmenter:
         )
 
         if has_real_tail_speech and self._frames:
-            parts = list(self._frames)
-            if self._remainder.size > 0:
-                parts.append(self._remainder)
-            pcm = np.concatenate(parts)
+            pcm = self._trim_silence_frames(
+                self._frames,
+                self._frame_speech,
+                allow_trim_head=(self._incoming_overlap_frames == 0),
+            )
+            if self._remainder.size > 0 and self._frame_speech[-1]:
+                pcm = np.concatenate([pcm, self._remainder])
             ov_sec = (self._incoming_overlap_frames * FRAME_SAMPLES) / SAMPLE_RATE
             seg = AudioSegment(samples=pcm, overlap_sec=ov_sec, has_speech=True)
         else:

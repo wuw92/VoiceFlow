@@ -779,3 +779,83 @@ def test_audio_capture_stereo_active_channel_selection_and_fallback(monkeypatch)
     monkeypatch.setattr("sounddevice.InputStream", lambda **kw: (_ for _ in ()).throw(RuntimeError("no device")))
     cap2 = AudioCapture()
     assert cap2.start() is False
+
+
+def test_back_to_back_injected_keyup_rdp_keepalive_and_vad_silence_trim(monkeypatch):
+    """Regressions: ignore LLKHF_INJECTED KEYUP, skip modifier wait while recording, RDP warm-hold, and VAD trim."""
+    from types import SimpleNamespace
+    from voiceflow.audio.capture import AudioCapture
+    from voiceflow.config import InputConfig
+    from voiceflow.input.hotkey import HotkeyManager
+    import voiceflow.platform.win32 as win32_mod
+
+    # 1) Synthetic LLKHF_INJECTED (0x10) KEYUP from Take 1's Ctrl+V MUST NOT stop Take 2 held on AltGr
+    events = []
+    ev_start = threading.Event()
+    ev_stop = threading.Event()
+    hk = HotkeyManager(
+        InputConfig(key="alt_gr", mode="hold", suppress=True),
+        on_start=lambda: (events.append("start"), ev_start.set()),
+        on_stop=lambda: (events.append("stop"), ev_stop.set()),
+        on_cancel=lambda: None,
+        on_esc_interrupt=lambda: None,
+        is_busy_for_esc=lambda: False,
+    )
+    hk._kb_listener = SimpleNamespace(suppress_event=lambda: None, stop=lambda: None)
+    try:
+        hk._kb_event_filter(0x0104, SimpleNamespace(vkCode=0xA5, flags=0))  # Physical AltGr down
+        assert ev_start.wait(timeout=2.0)
+        hk._kb_event_filter(0x0105, SimpleNamespace(vkCode=0xA5, flags=0x10))  # Injected KEYUP from SendInput
+        assert not ev_stop.wait(timeout=0.12)
+        assert events == ["start"]
+        hk._kb_event_filter(0x0105, SimpleNamespace(vkCode=0xA5, flags=0))  # Real physical release
+        assert ev_stop.wait(timeout=2.0)
+        assert events == ["start", "stop"]
+    finally:
+        hk.stop()
+
+    # 2) ClipboardPasteDeliverer skips the 350ms modifier wait when a back-to-back take is actively recording
+    seen_timeouts = []
+    deliv = win32_mod.ClipboardPasteDeliverer(is_recording=lambda: True)
+    monkeypatch.setattr(deliv, "check_safe_paste", lambda t: (True, "ok"))
+    monkeypatch.setattr(win32_mod, "_has_non_text_clipboard_format", lambda: False)
+    monkeypatch.setattr(win32_mod, "get_clipboard_text", lambda: None)
+    monkeypatch.setattr(win32_mod, "set_clipboard_text", lambda txt: True)
+    monkeypatch.setattr(
+        win32_mod,
+        "_wait_interfering_modifiers_released",
+        lambda timeout_sec=0.35, **kw: (seen_timeouts.append(timeout_sec), [0xA5])[1],
+    )
+    monkeypatch.setattr(win32_mod, "_send_ctrl_v", lambda held=None: True)
+    res = deliv.deliver("hello", win32_mod.WindowSnapshot(hwnd=100, pid=200, app_name="code.exe"))
+    assert res.pasted is True and seen_timeouts == [0.0]
+
+    # 3) RDP Remote Audio extends warm-hold to 300s and tolerates 3s silence callback jitter
+    cap = AudioCapture(idle_release_sec=30.0)
+    cap._stream = SimpleNamespace(active=True)
+    cap._running = True
+    cap._resolved_device_name = "Remote Audio"
+    assert cap._effective_idle_release_sec() == 300.0
+    cap._last_callback_at = time.monotonic() - 3.5
+    assert cap.is_healthy(max_stale_sec=2.0) is True
+    cap._resolved_device_name = "USB Microphone"
+    assert cap._effective_idle_release_sec() == 30.0
+    assert cap.is_healthy(max_stale_sec=2.0) is False
+
+    # 4) VadSegmenter trims pure leading/trailing silence while retaining ~128ms padding
+    class PatternVad:
+        def __init__(self):
+            self.idx = 0
+        def reset(self):
+            self.idx = 0
+        def speech_prob(self, frame):
+            self.idx += 1
+            # Frames 31..45 (15 frames = 0.48s) are speech; frames 1..30 and 46..80 are silence
+            return 0.9 if 31 <= self.idx <= 45 else 0.05
+
+    seg = VadSegmenter(vad=PatternVad(), min_seg_sec=4.0, max_seg_sec=9.0, silence_ms=1000)
+    assert seg.push(np.zeros(80 * 512, dtype=np.float32)) == []
+    tail = seg.flush()
+    assert tail.has_speech is True
+    # 15 speech frames + 4 head pad + 4 tail pad = 23 frames (vs 80 total frames)
+    assert len(tail.samples) == 23 * 512

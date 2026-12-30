@@ -139,7 +139,9 @@ class DictationController:
 
         self._polish_exec = ThreadPoolExecutor(max_workers=4, thread_name_prefix="vf-polish")
         self._finalize_exec = ThreadPoolExecutor(max_workers=4, thread_name_prefix="vf-finalize")
-        self._deliverer: TextDeliverer = deliverer or ClipboardPasteDeliverer()
+        self._deliverer: TextDeliverer = deliverer or ClipboardPasteDeliverer(
+            is_recording=lambda: self._recording_session is not None,
+        )
         self.history = RecentHistory(max_items=initial_cfg.storage.history_max_items)
         self.eval_ring = EvalRingStore(
             enabled=initial_cfg.storage.eval_ring_enabled,
@@ -829,11 +831,19 @@ class DictationController:
             self._finish_session(sess, hud_kind="error", hud_msg="听写失败，请重试")
 
     def _wait_for_delivery_turn(self, sess: DictationSession) -> bool:
-        """Coordinate delivery wait with watchdog timeout so completed takes are never dropped."""
+        """Preserve strict start-order delivery within the same target window without blocking different windows."""
         deadline = time.monotonic() + self._post_release_timeout + 5.0
+        sess_hwnd = sess.target.hwnd
         with self._delivery_cond:
             while not self._shutting_down.is_set() and not sess.cancel_event.is_set() and not sess.finalized:
-                if not self._pending_sessions or self._pending_sessions[0] is sess:
+                blocked = False
+                for prev in self._pending_sessions:
+                    if prev is sess:
+                        break
+                    if not sess_hwnd or not prev.target.hwnd or prev.target.hwnd == sess_hwnd:
+                        blocked = True
+                        break
+                if not blocked:
                     return True
                 rem = deadline - time.monotonic()
                 if rem <= 0:

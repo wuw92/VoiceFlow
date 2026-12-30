@@ -38,6 +38,9 @@ _LLM_TRIGGER_FILLERS_RE = re.compile(r"(?:^|[，,。！？\s])(?:呃+|嗯+|额+|
 _SELF_CORRECTION_RE = re.compile(r"(?:不对|不是|我是说|重说|改成|应该是|算了)")
 _STUTTER_RE = re.compile(r"([\u4e00-\u9fff]{2,4})[，,\s]*\1")
 _ASCII_TOKEN_RE = re.compile(r"[A-Za-z]{2,}")
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_CJK_TO_ASCII_RE = re.compile(r"([\u4e00-\u9fff])([A-Za-z])")
+_ASCII_TO_CJK_RE = re.compile(r"([A-Za-z])([\u4e00-\u9fff])")
 
 # Safety guardrail patterns
 _CHAT_PREFIX_RE = re.compile(
@@ -94,6 +97,9 @@ def clean_disfluencies(text: str) -> str:
     s = _DUP_CONNECTOR_RE.sub(r"\1", s)
     s = re.sub(r"([，,。！？]){2,}", r"\1", s)
     s = re.sub(r"^[，,、；：]+", "", s)
+    # Deterministic CJK-English letter spacing (leaves CJK-digit pairs like '第1句' untouched)
+    s = _CJK_TO_ASCII_RE.sub(r"\1 \2", s)
+    s = _ASCII_TO_CJK_RE.sub(r"\1 \2", s)
     return s.strip()
 
 
@@ -194,8 +200,12 @@ def needs_llm_polish(text: str, *, max_clean_chars: int = 24) -> Tuple[bool, str
         return True, "self_correction"
     if _STUTTER_RE.search(s):
         return True, "phrase_stutter"
-    if _ASCII_TOKEN_RE.search(s):
-        return True, "english_tech_term"
+    # In short clean CJK+English utterances, only call LLM when lowercase ASCII tokens may need casing/spelling repair
+    # (already-capitalized terms like App/Remote/GitHub or clean short English sentences bypass in <1ms).
+    if _CJK_CHAR_RE.search(s):
+        tokens = _ASCII_TOKEN_RE.findall(s)
+        if any(tok.islower() for tok in tokens):
+            return True, "english_tech_term"
     return False, "clean_tier0_bypass"
 
 

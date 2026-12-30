@@ -202,15 +202,19 @@ class OpenAICompatProvider:
             return "无法连接到该地址，请确认服务已启动"
         return "连接失败，请检查服务地址和网络"
 
-    def _post_chat(self, messages: List[Dict[str, str]]) -> str:
+    def _post_chat(self, messages: List[Dict[str, str]], *, max_tokens: Optional[int] = None) -> str:
         sess = self._get_session()
+        payload: Dict[str, Any] = {
+            "model": self._model,
+            "messages": messages,
+            "temperature": 0.1,
+        }
+        model_low = self._model.lower()
+        if max_tokens is not None and not model_low.startswith(("o1", "o3", "o4", "gpt-5")):
+            payload["max_tokens"] = int(max_tokens)
         resp = sess.post(
             self._endpoint_url,
-            json={
-                "model": self._model,
-                "messages": messages,
-                "temperature": 0.1,
-            },
+            json=payload,
             timeout=self._timeout_sec,
         )
         resp.raise_for_status()
@@ -227,10 +231,13 @@ class OpenAICompatProvider:
         if not self._endpoint_url:
             return False, "请输入服务地址"
         try:
-            self._post_chat([
-                {"role": "system", "content": SYSTEM_PROMPT_BASE},
-                {"role": "user", "content": "<transcript>\n你好，测试连接。\n</transcript>"},
-            ])
+            self._post_chat(
+                [
+                    {"role": "system", "content": SYSTEM_PROMPT_BASE},
+                    {"role": "user", "content": "<transcript>\n你好，测试连接。\n</transcript>"},
+                ],
+                max_tokens=64,
+            )
             self._consecutive_failures = 0
             self._cooldown_until = 0.0
             self._last_error_msg = ""
@@ -254,18 +261,21 @@ class OpenAICompatProvider:
         if time.monotonic() < self._cooldown_until:
             return ""
         try:
-            out = self._post_chat([
-                {"role": "system", "content": self._system_prompt},
-                {
-                    "role": "user",
-                    "content": build_user_prompt(
-                        text,
-                        context,
-                        prev_tail=prev_tail,
-                        dynamic_candidates=dynamic_candidates,
-                    ),
-                },
-            ])
+            out = self._post_chat(
+                [
+                    {"role": "system", "content": self._system_prompt},
+                    {
+                        "role": "user",
+                        "content": build_user_prompt(
+                            text,
+                            context,
+                            prev_tail=prev_tail,
+                            dynamic_candidates=dynamic_candidates,
+                        ),
+                    },
+                ],
+                max_tokens=max(128, min(1024, int(len(text) * 2.5) + 64)),
+            )
             if cancel_event.is_set():
                 return ""
             self._consecutive_failures = 0

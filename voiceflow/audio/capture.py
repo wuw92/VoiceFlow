@@ -16,6 +16,10 @@ import sounddevice as sd
 from voiceflow.logging_setup import logger
 
 
+def _is_remote_audio_device(name: str) -> bool:
+    return "remote audio" in (name or "").lower()
+
+
 def select_active_mono(indata: np.ndarray, *, preferred_ch: int = 0) -> tuple[np.ndarray, int]:
     """
     Extract mono float32 audio with AC-RMS active-channel latching.
@@ -88,6 +92,7 @@ class AudioCapture:
         self._on_level = on_level
 
         self._stream: Optional[sd.InputStream] = None
+        self._resolved_device_name: str = ""
         self._sample_rate: int = 16000
         self._active_ch: int = 0
         self._fir = Downsample3xFIR()
@@ -140,16 +145,56 @@ class AudioCapture:
             return False
         if self._last_callback_at <= 0.0:
             return True
-        return (time.monotonic() - self._last_callback_at) <= max_stale_sec
+        # RDP Remote Audio briefly pauses callbacks during silence; avoid unnecessary stream teardown/reopen.
+        effective_stale = max(max_stale_sec, 6.0) if _is_remote_audio_device(self._resolved_device_name) else max_stale_sec
+        return (time.monotonic() - self._last_callback_at) <= effective_stale
+
+    def _effective_idle_release_sec(self) -> float:
+        # RDP Remote Audio incurs ~0.75-1.3s cold first-callback blackout on reopen; keep warm longer during active work.
+        if self._idle_release_sec >= 5.0 and _is_remote_audio_device(self._resolved_device_name):
+            return max(self._idle_release_sec, 300.0)
+        return self._idle_release_sec
+
+    @staticmethod
+    def _prefer_directsound_for_rdp(name_lower: str) -> Optional[int]:
+        if not _is_remote_audio_device(name_lower):
+            return None
+        try:
+            for idx, dev in enumerate(sd.query_devices()):
+                if int(dev.get("max_input_channels", 0)) <= 0:
+                    continue
+                if str(dev.get("name", "")).strip().lower() != name_lower:
+                    continue
+                api = str(sd.query_hostapis(dev["hostapi"]).get("name", "")).lower()
+                if "directsound" in api:
+                    return idx
+        except Exception:
+            pass
+        return None
 
     def _resolve_device(self) -> Optional[int]:
         if not self._device_name:
+            try:
+                cur = sd.query_devices(None, kind="input")
+                if isinstance(cur, dict):
+                    ds_idx = self._prefer_directsound_for_rdp(str(cur.get("name", "")).strip().lower())
+                    if ds_idx is not None:
+                        return ds_idx
+            except Exception:
+                pass
             return None
         needle = self._device_name.lower()
         try:
+            first_match: Optional[int] = None
             for idx, dev in enumerate(sd.query_devices()):
                 if dev.get("max_input_channels", 0) > 0 and needle in str(dev.get("name", "")).lower():
-                    return idx
+                    if first_match is None:
+                        first_match = idx
+                    if _is_remote_audio_device(str(dev.get("name", ""))):
+                        api = str(sd.query_hostapis(dev["hostapi"]).get("name", "")).lower()
+                        if "directsound" in api:
+                            return idx
+            return first_match
         except Exception as e:
             logger.warning(f"[AudioCapture] device lookup failed: {e}")
         return None
@@ -200,6 +245,7 @@ class AudioCapture:
                     )
                     stream.start()
                     self._stream = stream
+                    self._resolved_device_name = str(dev_info.get("name", ""))
                     self._sample_rate = rate
                     self._running = True
                     logger.info(
@@ -224,9 +270,10 @@ class AudioCapture:
 
     def _schedule_idle_release_locked(self) -> None:
         self._cancel_idle_timer_locked()
-        if self._idle_release_sec <= 0.0 or not self._running:
+        hold_sec = self._effective_idle_release_sec()
+        if hold_sec <= 0.0 or not self._running:
             return
-        t = threading.Timer(self._idle_release_sec, self._release_if_idle)
+        t = threading.Timer(hold_sec, self._release_if_idle)
         t.daemon = True
         self._idle_timer = t
         t.start()
@@ -242,14 +289,15 @@ class AudioCapture:
             self._idle_timer = None
             if self._active_q is not None or not self._running:
                 return
-        logger.debug(f"[AudioCapture] Idle {self._idle_release_sec:.0f}s; releasing microphone")
+        logger.debug(f"[AudioCapture] Idle {self._effective_idle_release_sec():.0f}s; releasing microphone")
         self.stop()
 
     def warmup(self) -> bool:
-        """Pre-warm Windows WASAPI graph once (~200ms) then immediately release mic so future opens take ~20ms."""
+        """Pre-warm audio graph once then release mic (RDP Remote Audio uses longer warm-hold during active work)."""
         if self.start():
+            hold_sec = self._effective_idle_release_sec()
             self.stop()
-            logger.info("[AudioCapture] Microphone warmed and released (on-demand + 30s warm-hold)")
+            logger.info(f"[AudioCapture] Microphone warmed and released (on-demand + {hold_sec:.0f}s warm-hold)")
             return True
         return False
 

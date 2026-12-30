@@ -4,29 +4,88 @@
 from __future__ import annotations
 
 from collections import deque
+import ctypes
+from ctypes import wintypes
 import math
+import os
 import queue
 import threading
 import time
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
 
 import numpy as np
 import sounddevice as sd
 
 from voiceflow.logging_setup import logger
 
+_PA_LOCK = threading.Lock()
+_PA_FINGERPRINT: Optional[Tuple[str, ...]] = None
+_ACTIVE_STREAMS = 0
 
-def _is_remote_audio_device(name: str) -> bool:
+
+def _is_virtual_remote_audio(name: str) -> bool:
+    """Virtual remote channels (e.g. RDP) have no Bluetooth HFP side effect and pay high cold-open latency."""
     return "remote audio" in (name or "").lower()
 
 
+class _WAVEINCAPSW(ctypes.Structure):
+    _fields_ = [
+        ("wMid", wintypes.WORD),
+        ("wPid", wintypes.WORD),
+        ("vDriverVersion", wintypes.UINT),
+        ("szPname", wintypes.WCHAR * 32),
+        ("dwFormats", wintypes.DWORD),
+        ("wChannels", wintypes.WORD),
+        ("wReserved1", wintypes.WORD),
+    ]
+
+
+def _audio_input_fingerprint() -> Optional[Tuple[str, ...]]:
+    """Query live Windows WaveIn device order (<0.5ms); detects hot-plug and default-mic switches."""
+    if os.name != "nt":
+        return None
+    try:
+        winmm = ctypes.WinDLL("winmm")
+        winmm.waveInGetNumDevs.restype = wintypes.UINT
+        winmm.waveInGetDevCapsW.argtypes = [ctypes.c_size_t, ctypes.POINTER(_WAVEINCAPSW), wintypes.UINT]
+        winmm.waveInGetDevCapsW.restype = wintypes.UINT
+        n = int(winmm.waveInGetNumDevs())
+        caps = _WAVEINCAPSW()
+        sz = ctypes.sizeof(_WAVEINCAPSW)
+        names = [
+            caps.szPname
+            for i in range(n)
+            if winmm.waveInGetDevCapsW(i, ctypes.byref(caps), sz) == 0
+        ]
+        return tuple(names)
+    except Exception:
+        return None
+
+
 def _refresh_portaudio() -> None:
-    """Re-initialize PortAudio to refresh cached Windows device/GUID tables after RDP reconnect or hot-plug."""
+    """Re-initialize PortAudio to refresh cached OS device tables after reconnect, wake, or hot-plug."""
     term = getattr(sd, "_terminate", None)
     init = getattr(sd, "_initialize", None)
     if callable(term) and callable(init):
         term()
         init()
+
+
+def _sync_portaudio_devices(*, force: bool = False) -> bool:
+    """Refresh PortAudio safely (only when zero streams are open) on topology change or explicit failure."""
+    global _PA_FINGERPRINT
+    with _PA_LOCK:
+        if _ACTIVE_STREAMS > 0:
+            return False
+        fp = _audio_input_fingerprint()
+        changed = fp is not None and _PA_FINGERPRINT is not None and fp != _PA_FINGERPRINT
+        if force or changed:
+            _refresh_portaudio()
+            _PA_FINGERPRINT = _audio_input_fingerprint() if force else fp
+            return True
+        if _PA_FINGERPRINT is None and fp is not None:
+            _PA_FINGERPRINT = fp
+        return False
 
 
 def select_active_mono(indata: np.ndarray, *, preferred_ch: int = 0) -> tuple[np.ndarray, int]:
@@ -109,6 +168,8 @@ class AudioCapture:
         self._preroll: deque[np.ndarray] = deque(maxlen=max(2, self._preroll_ms // 50))
         self._active_q: Optional["queue.Queue[Optional[np.ndarray]]"] = None
         self._running = False
+        self._stream_tracked = False
+        self._started_at: float = 0.0
         self._last_callback_at: float = 0.0
         self._current_level: float = 0.0
         self._idle_timer: Optional[threading.Timer] = None
@@ -119,7 +180,11 @@ class AudioCapture:
 
     @staticmethod
     def list_input_devices() -> list[dict]:
-        """List deduplicated microphone input devices for Settings UI."""
+        """List deduplicated microphone input devices for Settings UI (auto-syncs hot-plugged devices when idle)."""
+        try:
+            _sync_portaudio_devices(force=False)
+        except Exception:
+            pass
         seen: set[str] = set()
         out: list[dict] = []
         try:
@@ -149,74 +214,46 @@ class AudioCapture:
         except Exception:
             return False
 
-    def is_healthy(self, max_stale_sec: float = 2.0) -> bool:
+    def is_healthy(self, max_stale_sec: float = 4.5, startup_grace_sec: float = 2.5) -> bool:
+        """Verify stream is active AND actually delivering callbacks (catches silent/hung drivers after wake/reconnect)."""
         if not self.is_running:
             return False
+        now = time.monotonic()
         if self._last_callback_at <= 0.0:
-            return True
-        # RDP Remote Audio briefly pauses callbacks during silence; avoid unnecessary stream teardown/reopen.
-        effective_stale = max(max_stale_sec, 6.0) if _is_remote_audio_device(self._resolved_device_name) else max_stale_sec
-        return (time.monotonic() - self._last_callback_at) <= effective_stale
+            return self._started_at <= 0.0 or (now - self._started_at) <= startup_grace_sec
+        return (now - self._last_callback_at) <= max_stale_sec
 
     def _effective_idle_release_sec(self) -> float:
-        # RDP Remote Audio incurs ~0.75-1.3s cold first-callback blackout on reopen; keep warm longer during active work.
-        if self._idle_release_sec >= 5.0 and _is_remote_audio_device(self._resolved_device_name):
+        if self._idle_release_sec >= 5.0 and _is_virtual_remote_audio(self._resolved_device_name):
             return max(self._idle_release_sec, 300.0)
         return self._idle_release_sec
 
-    @staticmethod
-    def _prefer_directsound_for_rdp(name_lower: str) -> Optional[int]:
-        if not _is_remote_audio_device(name_lower):
-            return None
-        try:
-            for idx, dev in enumerate(sd.query_devices()):
-                if int(dev.get("max_input_channels", 0)) <= 0:
-                    continue
-                if str(dev.get("name", "")).strip().lower() != name_lower:
-                    continue
-                api = str(sd.query_hostapis(dev["hostapi"]).get("name", "")).lower()
-                if "directsound" in api:
-                    return idx
-        except Exception:
-            pass
-        return None
-
     def _resolve_device_candidates(self) -> list[Optional[int]]:
-        """Return ordered PortAudio device indices to try (preferring DirectSound for RDP with MME/default fallback)."""
+        """Resolve configured device name, always falling back to system default (None) if unplugged."""
         if not self._device_name:
-            try:
-                cur = sd.query_devices(None, kind="input")
-                if isinstance(cur, dict):
-                    ds_idx = self._prefer_directsound_for_rdp(str(cur.get("name", "")).strip().lower())
-                    if ds_idx is not None:
-                        return [ds_idx, None]
-            except Exception:
-                pass
             return [None]
-
         needle = self._device_name.lower()
         try:
-            first_match: Optional[int] = None
-            ds_match: Optional[int] = None
             for idx, dev in enumerate(sd.query_devices()):
                 if dev.get("max_input_channels", 0) > 0 and needle in str(dev.get("name", "")).lower():
-                    if first_match is None:
-                        first_match = idx
-                    if ds_match is None and _is_remote_audio_device(str(dev.get("name", ""))):
-                        api = str(sd.query_hostapis(dev["hostapi"]).get("name", "")).lower()
-                        if "directsound" in api:
-                            ds_match = idx
-            cands: list[Optional[int]] = []
-            for idx in (ds_match, first_match):
-                if idx is not None and idx not in cands:
-                    cands.append(idx)
-            return cands or [None]
+                    return [idx, None]
         except Exception as e:
             logger.warning(f"[AudioCapture] device lookup failed: {e}")
         return [None]
 
     def _resolve_device(self) -> Optional[int]:
         return self._resolve_device_candidates()[0]
+
+    def _mark_stream_active(self, active: bool) -> None:
+        global _ACTIVE_STREAMS
+        if active and not self._stream_tracked:
+            with _PA_LOCK:
+                _ACTIVE_STREAMS += 1
+            self._stream_tracked = True
+        elif not active and self._stream_tracked:
+            with _PA_LOCK:
+                _ACTIVE_STREAMS = max(0, _ACTIVE_STREAMS - 1)
+            self._stream_tracked = False
 
     def _on_stream_finished(self) -> None:
         with self._lock:
@@ -228,6 +265,7 @@ class AudioCapture:
             if self._active_q is not None:
                 self._active_q.put_nowait(None)
                 self._active_q = None
+        self._mark_stream_active(False)
         logger.warning("[AudioCapture] Input stream finished unexpectedly (device disconnected?)")
 
     def _try_open_device(self, dev_idx: Optional[int]) -> bool:
@@ -262,7 +300,9 @@ class AudioCapture:
                     self._stream = stream
                     self._resolved_device_name = str(dev_info.get("name", ""))
                     self._sample_rate = rate
+                    self._started_at = time.monotonic()
                     self._running = True
+                    self._mark_stream_active(True)
                     logger.info(
                         f"[AudioCapture] Resident stream started: device='{dev_info.get('name', 'default')}', "
                         f"rate={rate}Hz, ch={ch}, block={blocksize}, preroll={self._preroll_ms}ms"
@@ -282,22 +322,25 @@ class AudioCapture:
             return True
         self.stop()
 
-        for dev_idx in self._resolve_device_candidates():
-            if self._try_open_device(dev_idx):
-                return True
-
-        # Stale PortAudio device/GUID table (e.g. after RDP reconnect DSERR_NODRIVER or USB/BT hot-plug): refresh once.
+        # Detect live hot-plug / default-device switches before opening (<0.5ms fast-path when unchanged).
         try:
-            _refresh_portaudio()
-            logger.info("[AudioCapture] Refreshed PortAudio device table after open failure; retrying")
+            if _sync_portaudio_devices(force=False):
+                logger.info("[AudioCapture] Audio device topology changed; refreshed PortAudio")
         except Exception as e:
-            logger.warning(f"[AudioCapture] PortAudio refresh failed: {e}")
-            logger.error("[AudioCapture] Failed to open microphone at both 16kHz and 48kHz")
-            return False
+            logger.debug(f"[AudioCapture] Topology sync skipped: {e}")
 
-        for dev_idx in self._resolve_device_candidates():
-            if self._try_open_device(dev_idx):
-                return True
+        for attempt in range(2):
+            for dev_idx in self._resolve_device_candidates():
+                if self._try_open_device(dev_idx):
+                    return True
+            if attempt == 0:
+                try:
+                    if not _sync_portaudio_devices(force=True):
+                        break
+                    logger.info("[AudioCapture] Refreshed PortAudio device table after open failure; retrying")
+                except Exception as e:
+                    logger.warning(f"[AudioCapture] PortAudio refresh failed: {e}")
+                    break
 
         logger.error("[AudioCapture] Failed to open microphone at both 16kHz and 48kHz")
         return False
@@ -358,6 +401,7 @@ class AudioCapture:
                 stream.close()
             except Exception:
                 pass
+        self._mark_stream_active(False)
 
     def reconfigure(self, *, device_name: str, preroll_ms: int) -> bool:
         changed = (device_name != self._device_name) or (int(preroll_ms) != self._preroll_ms)

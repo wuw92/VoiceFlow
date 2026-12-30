@@ -202,8 +202,44 @@ class _UiaContextWorker:
     def __init__(self):
         self._seq = itertools.count()
         self._req_q: "queue.PriorityQueue[Tuple[int, int, int, int, float, threading.Event, List[str]]]" = queue.PriorityQueue()
+        self._com_initialized = False
+        self._uia = None
+        self._uia_mod = None
+        self._text_unit_char = 0
+        self._ep_start = 0
+        self._ep_end = 1
+        self._last_init_fail = 0.0
         self._thread = threading.Thread(target=self._loop, daemon=True, name="vf-uia-com")
         self._thread.start()
+
+    def _ensure_uia(self) -> bool:
+        if self._uia is not None and self._uia_mod is not None:
+            return True
+        now = time.monotonic()
+        if self._last_init_fail > 0.0 and (now - self._last_init_fail) < 30.0:
+            return False
+        try:
+            import comtypes
+            import comtypes.client
+
+            if not self._com_initialized:
+                comtypes.CoInitialize()
+                self._com_initialized = True
+            uia = comtypes.client.CreateObject("{ff48dba4-60ef-4201-aa87-54103eef594e}")
+            uia_mod = comtypes.client.GetModule("UIAutomationCore.dll")
+            self._uia = uia.QueryInterface(uia_mod.IUIAutomation)
+            self._uia_mod = uia_mod
+            self._text_unit_char = int(getattr(uia_mod, "TextUnit_Character", 0))
+            self._ep_start = int(getattr(uia_mod, "TextPatternRangeEndpoint_Start", 0))
+            self._ep_end = int(getattr(uia_mod, "TextPatternRangeEndpoint_End", 1))
+            self._last_init_fail = 0.0
+            return True
+        except Exception as e:
+            logger.debug(f"[UIA] COM init unavailable: {e}")
+            self._uia = None
+            self._uia_mod = None
+            self._last_init_fail = now
+            return False
 
     def read_context(self, target_hwnd: int, target_pid: int, timeout: float = 0.16, *, priority: int = 0) -> str:
         ev = threading.Event()
@@ -218,29 +254,12 @@ class _UiaContextWorker:
         return ""
 
     def _loop(self) -> None:
-        try:
-            import comtypes
-            import comtypes.client
-
-            comtypes.CoInitialize()
-            uia = comtypes.client.CreateObject("{ff48dba4-60ef-4201-aa87-54103eef594e}")
-            uia_mod = comtypes.client.GetModule("UIAutomationCore.dll")
-            uia = uia.QueryInterface(uia_mod.IUIAutomation)
-            text_unit_char = int(getattr(uia_mod, "TextUnit_Character", 0))
-            ep_start = int(getattr(uia_mod, "TextPatternRangeEndpoint_Start", 0))
-            ep_end = int(getattr(uia_mod, "TextPatternRangeEndpoint_End", 1))
-        except Exception as e:
-            logger.debug(f"[UIA] COM init unavailable: {e}")
-            uia = None
-            uia_mod = None
-            text_unit_char = 0
-            ep_start = 0
-            ep_end = 1
-
         while True:
             _prio, _seq, target_hwnd, target_pid, deadline, ev, box = self._req_q.get()
             text = ""
-            if time.monotonic() < deadline and uia is not None and uia_mod is not None:
+            if time.monotonic() < deadline and self._ensure_uia():
+                uia = self._uia
+                uia_mod = self._uia_mod
                 try:
                     el = uia.GetFocusedElement()
                     if el is not None:
@@ -258,8 +277,8 @@ class _UiaContextWorker:
                                 if sels and sels.Length > 0:
                                     rng = sels.GetElement(0).Clone()
                                     try:
-                                        rng.MoveEndpointByUnit(ep_start, text_unit_char, -180)
-                                        rng.MoveEndpointByUnit(ep_end, text_unit_char, 80)
+                                        rng.MoveEndpointByUnit(self._ep_start, self._text_unit_char, -180)
+                                        rng.MoveEndpointByUnit(self._ep_end, self._text_unit_char, 80)
                                     except Exception:
                                         pass
                                     text = (rng.GetText(300) or "").strip()
@@ -277,7 +296,8 @@ class _UiaContextWorker:
                             except Exception:
                                 pass
                 except Exception:
-                    pass
+                    # Drop stale COM proxy on session reconnect / RPC disconnect so next call lazily re-acquires it.
+                    self._uia = None
             box.append(text[:300])
             ev.set()
 
@@ -381,14 +401,17 @@ _U32.CreateWindowExW.argtypes = [
     wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
 ]
 _U32.CreateWindowExW.restype = wintypes.HWND
+_U32.IsWindow.argtypes = [wintypes.HWND]
+_U32.IsWindow.restype = wintypes.BOOL
 _K32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 _K32.GetModuleHandleW.restype = wintypes.HMODULE
 
 
 def _get_clip_owner_hwnd() -> Optional[int]:
     global _CLIP_OWNER_HWND
-    if _CLIP_OWNER_HWND:
+    if _CLIP_OWNER_HWND and _U32.IsWindow(_CLIP_OWNER_HWND):
         return _CLIP_OWNER_HWND
+    _CLIP_OWNER_HWND = None
     try:
         hinst = _K32.GetModuleHandleW(None)
         hwnd = _U32.CreateWindowExW(0, "STATIC", "VFClipOwner", 0, 0, 0, 0, 0, None, None, hinst, None)

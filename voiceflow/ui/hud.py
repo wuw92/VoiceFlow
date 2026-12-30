@@ -540,12 +540,22 @@ class StatusHUD:
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._started = False
+        self._allow_restart = False
+        self._last_restart_at = 0.0
+        self._restart_lock = threading.Lock()
         self._gen_lock = threading.Lock()
         self._active_gen = 0
 
     def start(self) -> None:
-        if not self.enabled or self._started:
+        if not self.enabled:
             return
+        with self._restart_lock:
+            self._allow_restart = True
+            if self._started:
+                return
+            self._launch_thread_locked()
+
+    def _launch_thread_locked(self) -> None:
         # 清空上次 stop() 可能残留的 ("quit",)，彻底修复关闭后再开启永久假死 Bug
         while True:
             try:
@@ -560,7 +570,10 @@ class StatusHUD:
         self._thread.start()
 
     def stop(self) -> None:
-        if not self._started:
+        with self._restart_lock:
+            self._allow_restart = False
+            was_started = self._started
+        if not was_started:
             return
         self._put(("quit",))
         self._stop_event.set()
@@ -571,6 +584,13 @@ class StatusHUD:
     def _put(self, item: tuple) -> None:
         if not self.enabled:
             return
+        if item[0] != "quit" and self._allow_restart and not self._started:
+            now = time.monotonic()
+            with self._restart_lock:
+                if self._allow_restart and not self._started and (now - self._last_restart_at) >= 2.0:
+                    self._last_restart_at = now
+                    logger.info("[StatusHUD] Restarting HUD thread after unexpected exit")
+                    self._launch_thread_locked()
         try:
             self._q.put_nowait(item)
         except queue.Full:
@@ -733,11 +753,20 @@ class StatusHUD:
                     _user32.TranslateMessage(ctypes.byref(msg_struct))
                     _user32.DispatchMessageW(ctypes.byref(msg_struct))
 
+                pending_evs = []
+                if state["mode"] == "idle":
+                    # Block with timeout while idle (zero 20Hz polling; wakes in 0ms when an event arrives).
+                    try:
+                        pending_evs.append(self._q.get(timeout=0.5))
+                    except queue.Empty:
+                        continue
                 while True:
                     try:
-                        ev = self._q.get_nowait()
+                        pending_evs.append(self._q.get_nowait())
                     except queue.Empty:
                         break
+
+                for ev in pending_evs:
                     kind = ev[0]
                     if kind == "quit":
                         _hide_now()
@@ -832,13 +861,13 @@ class StatusHUD:
                             state["visible"] = True
                         state["dirty"] = False
 
-                # 录音 25 FPS 保证声波丝滑，处理中降到 12 FPS 减少与 CPU ASR 争核
+                # 录音 25 FPS 保证声波丝滑，处理中降到 12 FPS 减少与 CPU ASR 争核；idle 在循环顶阻塞等待
                 if state["mode"] == "recording":
                     time.sleep(0.04)
                 elif state["mode"] in ("transcribing", "polishing"):
                     time.sleep(0.08)
-                else:
-                    time.sleep(0.05)
+                elif state["mode"] != "idle":
+                    time.sleep(0.04)
         except Exception as e:
             logger.warning(f"StatusHUD 线程异常退出: {e}", exc_info=True)
         finally:

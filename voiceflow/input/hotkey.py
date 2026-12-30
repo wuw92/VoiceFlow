@@ -154,6 +154,17 @@ class HotkeyStateMachine:
         if self._key_down:
             self._cancelled_while_held = True
 
+    def recover_lost_release(self) -> Optional[str]:
+        """Clear physical key-down latch after a lost WM_KEYUP (Win+L / UAC / RDP disconnect)."""
+        if not self._key_down and not self._cancelled_while_held:
+            return None
+        self._key_down = False
+        self._cancelled_while_held = False
+        if self._recording and not self._locked_toggle:
+            self._recording = False
+            return "stop"
+        return None
+
 
 class HotkeyManager:
     """Zero-blocking Windows keyboard & mouse hook manager (handles suppressed WM_SYSKEY/XBUTTON directly in filter)."""
@@ -187,6 +198,7 @@ class HotkeyManager:
         self._pressed_vks: set[int] = set()
         self._suppress_up_vks: set[int] = set()
         self._trigger_active = False
+        self._last_single_down_at = 0.0
         self._suspended_until = 0.0
 
     @staticmethod
@@ -203,20 +215,30 @@ class HotkeyManager:
             self._pressed_vks.clear()
             self._suppress_up_vks.clear()
             self._trigger_active = False
+            self._last_single_down_at = 0.0
 
-    def _prune_stale_modifiers_locked(self, current_vk: int) -> None:
-        """Drop modifiers whose WM_KEYUP was lost across Win+L, UAC, or elevated windows."""
+    def _prune_stale_modifiers_locked(self, current_vk: int) -> Optional[str]:
+        """Drop modifiers whose WM_KEYUP was lost across Win+L, UAC, or elevated windows, healing stuck combos."""
         probe = self._is_vk_down
         if probe is None:
             if not isinstance(self._kb_listener, keyboard.Listener):
-                return
+                return None
             probe = _win32_is_vk_down
         stale = [
             m for m in (self._pressed_vks & ALL_MODIFIER_VKS)
             if m != current_vk and m not in self._suppress_up_vks and not probe(m)
         ]
+        if not stale:
+            return None
         for m in stale:
             self._pressed_vks.discard(m)
+        if self._trigger_active and self._spec.kind in ("chord", "combo"):
+            mods_ok = all(any(v in self._pressed_vks for v in grp) for grp in self._spec.modifier_groups)
+            if not mods_ok:
+                self._trigger_active = False
+                self._suppress_up_vks.clear()
+                return self._sm.recover_lost_release()
+        return None
 
     def _is_suspended(self) -> bool:
         until = self._suspended_until
@@ -348,13 +370,16 @@ class HotkeyManager:
             return True
 
         # Track live pressed VKs for chord / combo matching
+        stale_action: Optional[str] = None
         with self._lock:
             if is_down:
                 self._pressed_vks.add(vk)
-                self._prune_stale_modifiers_locked(vk)
+                stale_action = self._prune_stale_modifiers_locked(vk)
             elif is_up:
                 self._pressed_vks.discard(vk)
             spec = self._spec
+        if stale_action:
+            self._dispatch_action(stale_action)
 
         if spec.input_type != "keyboard":
             return True
@@ -364,11 +389,23 @@ class HotkeyManager:
             if vk not in spec.primary_vks:
                 return True
             if is_down:
+                now = time.monotonic()
                 with self._lock:
-                    action = self._sm.on_press()
+                    # Windows max keyboard auto-repeat delay is 1.0s; a fresh KEYDOWN >1.5s after the last
+                    # single-key KEYDOWN while _key_down is still latched means WM_KEYUP was lost (Win+L/UAC/RDP).
+                    lost_action = (
+                        self._sm.recover_lost_release()
+                        if (self._last_single_down_at > 0.0 and (now - self._last_single_down_at) > 1.5)
+                        else None
+                    )
+                    self._last_single_down_at = now
+                    action = self._sm.on_press(now)
+                if lost_action:
+                    self._dispatch_action(lost_action)
                 self._dispatch_action(action)
             elif is_up:
                 with self._lock:
+                    self._last_single_down_at = 0.0
                     action = self._sm.on_release()
                 self._dispatch_action(action)
                 if spec.is_bare_alt:

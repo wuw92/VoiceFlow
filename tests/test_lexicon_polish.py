@@ -239,6 +239,14 @@ def test_openai_compat_provider_real_http_polish_and_dynamic_candidates():
             ln = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(ln).decode("utf-8"))
             received_bodies.append(body)
+            if mode["kind"] == "400_no_max_tokens" and "max_tokens" in body:
+                err = b'{"error": {"message": "Unsupported parameter: max_tokens"}}'
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+                return
             if mode["kind"] == "401":
                 self.send_response(401)
                 self.end_headers()
@@ -292,6 +300,15 @@ def test_openai_compat_provider_real_http_polish_and_dynamic_candidates():
         assert "VoiceFlow" in last_msgs[0]["content"]
         assert "HybridIndex" in last_msgs[1]["content"]
         assert isinstance(received_bodies[-1].get("max_tokens"), int) and received_bodies[-1]["max_tokens"] >= 128
+
+        mode["kind"] = "400_no_max_tokens"
+        out_adapt = prov.polish("测试自适应参数", context="", cancel_event=threading.Event())
+        assert out_adapt == "测试 FastAPI 接口润色成功。"
+        assert "max_tokens" not in received_bodies[-1]
+        # Subsequent request remembers _omit_max_tokens without an extra 400 round-trip
+        before_n = len(received_bodies)
+        assert prov.polish("二次验证", context="", cancel_event=threading.Event()) == "测试 FastAPI 接口润色成功。"
+        assert len(received_bodies) == before_n + 1 and "max_tokens" not in received_bodies[-1]
 
         mode["kind"] = "401"
         ok, msg = prov.test_connection()

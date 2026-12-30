@@ -811,8 +811,47 @@ def test_back_to_back_injected_keyup_rdp_keepalive_and_vad_silence_trim(monkeypa
         hk._kb_event_filter(0x0105, SimpleNamespace(vkCode=0xA5, flags=0))  # Real physical release
         assert ev_stop.wait(timeout=2.0)
         assert events == ["start", "stop"]
+
+        # 1b) Lost WM_KEYUP (Win+L / UAC / RDP disconnect): fresh KEYDOWN after >1.5s gap heals latch & starts cleanly
+        events.clear()
+        ev_start.clear()
+        ev_stop.clear()
+        hk._kb_event_filter(0x0104, SimpleNamespace(vkCode=0xA5, flags=0))
+        assert ev_start.wait(timeout=2.0)
+        hk._last_single_down_at = time.monotonic() - 2.0  # Simulate >1.5s elapsed with lost KEYUP
+        ev_start.clear()
+        hk._kb_event_filter(0x0104, SimpleNamespace(vkCode=0xA5, flags=0))
+        assert ev_stop.wait(timeout=2.0) and ev_start.wait(timeout=2.0)
+        assert events == ["start", "stop", "start"]
     finally:
         hk.stop()
+
+    # 1c) Combo lost modifier WM_KEYUP heals _trigger_active + _suppress_up_vks + dispatches stop
+    combo_evs = []
+    ev_c_stop = threading.Event()
+    phys = {0xA2, 0xA4}
+    hk_c = HotkeyManager(
+        InputConfig(key="ctrl+alt+f5", mode="hold", suppress=True),
+        on_start=lambda: combo_evs.append("start"),
+        on_stop=lambda: (combo_evs.append("stop"), ev_c_stop.set()),
+        on_cancel=lambda: None,
+        on_esc_interrupt=lambda: None,
+        is_busy_for_esc=lambda: False,
+        is_vk_down=lambda vk: vk in phys,
+    )
+    hk_c._kb_listener = SimpleNamespace(suppress_event=lambda: None, stop=lambda: None)
+    try:
+        hk_c._kb_event_filter(0x0100, SimpleNamespace(vkCode=0xA2, flags=0))
+        hk_c._kb_event_filter(0x0104, SimpleNamespace(vkCode=0xA4, flags=0))
+        hk_c._kb_event_filter(0x0104, SimpleNamespace(vkCode=0x74, flags=0))  # F5 down -> start
+        assert hk_c._trigger_active is True
+        phys.clear()  # Win+L stole KEYUPs for LCtrl/LAlt/F5
+        hk_c._kb_event_filter(0x0100, SimpleNamespace(vkCode=0x41, flags=0))  # Next normal key heals state
+        assert ev_c_stop.wait(timeout=2.0)
+        assert hk_c._trigger_active is False and not hk_c._suppress_up_vks
+        assert combo_evs == ["start", "stop"]
+    finally:
+        hk_c.stop()
 
     # 2) ClipboardPasteDeliverer skips the 350ms modifier wait when a back-to-back take is actively recording
     seen_timeouts = []
@@ -830,22 +869,27 @@ def test_back_to_back_injected_keyup_rdp_keepalive_and_vad_silence_trim(monkeypa
     res = deliv.deliver("hello", win32_mod.WindowSnapshot(hwnd=100, pid=200, app_name="code.exe"))
     assert res.pasted is True and seen_timeouts == [0.0]
 
-    # 3) RDP Remote Audio extends warm-hold to 300s, tolerates 3s jitter, falls back from stale DirectSound, and refreshes PortAudio
+    # 3) Universal audio reconnect, silent-stall detection, hot-plug topology sync, and virtual remote warm-hold
+    import voiceflow.audio.capture as cap_mod
+
     cap = AudioCapture(idle_release_sec=30.0)
     cap._stream = SimpleNamespace(active=True)
     cap._running = True
+    cap._started_at = time.monotonic() - 3.0  # Opened 3s ago with zero callbacks -> hung/silent driver!
+    assert cap.is_healthy() is False
+    cap._last_callback_at = time.monotonic() - 3.5
+    assert cap.is_healthy() is True  # Unified 4.5s stale tolerance
+    cap._last_callback_at = time.monotonic() - 5.0
+    assert cap.is_healthy() is False
     cap._resolved_device_name = "Remote Audio"
     assert cap._effective_idle_release_sec() == 300.0
-    cap._last_callback_at = time.monotonic() - 3.5
-    assert cap.is_healthy(max_stale_sec=2.0) is True
     cap._resolved_device_name = "USB Microphone"
     assert cap._effective_idle_release_sec() == 30.0
-    assert cap.is_healthy(max_stale_sec=2.0) is False
 
-    # 3b) DirectSound DSERR_NODRIVER falls back to default MME (None), and stale PortAudio table recovers via refresh
-    import voiceflow.audio.capture as cap_mod
-    opened_devs = []
+    # 3b) Hot-plug topology change auto-refreshes PortAudio before open & list; named-device unplug falls back to default
     refreshed = {"n": 0}
+    cur_fp = [("Built-in Mic",)]
+    opened_devs = []
 
     class OkStream:
         active = False
@@ -854,35 +898,45 @@ def test_back_to_back_injected_keyup_rdp_keepalive_and_vad_silence_trim(monkeypa
         def close(self): pass
 
     fake_devs = [
-        {"name": "Remote Audio", "max_input_channels": 2, "hostapi": 0},
-        {"name": "Remote Audio", "max_input_channels": 2, "hostapi": 1},
+        {"name": "Built-in Mic", "max_input_channels": 2, "hostapi": 0},
+        {"name": "USB Headset", "max_input_channels": 2, "hostapi": 0},
     ]
-    monkeypatch.setattr("sounddevice.query_devices", lambda dev=None, kind=None: fake_devs if dev is None and kind is None else fake_devs[0 if dev is None else dev])
-    monkeypatch.setattr("sounddevice.query_hostapis", lambda idx: {"name": "MME" if idx == 0 else "Windows DirectSound"})
+    monkeypatch.setattr(cap_mod, "_PA_FINGERPRINT", None)
+    monkeypatch.setattr(cap_mod, "_ACTIVE_STREAMS", 0)
+    monkeypatch.setattr(cap_mod, "_audio_input_fingerprint", lambda: cur_fp[0])
     monkeypatch.setattr(cap_mod, "_refresh_portaudio", lambda: refreshed.__setitem__("n", refreshed["n"] + 1))
+    monkeypatch.setattr("sounddevice.query_devices", lambda dev=None, kind=None: fake_devs if dev is None and kind is None else fake_devs[0 if dev is None else dev])
 
-    # Case A: DirectSound (dev=1) raises DSERR_NODRIVER, default MME (None) succeeds immediately without refresh
-    def _fail_ds(*, device, **kw):
+    # First call records baseline fingerprint (0 refresh)
+    assert cap_mod._sync_portaudio_devices(force=False) is False and refreshed["n"] == 0
+    # User plugs in USB headset -> fingerprint changes -> refreshes PortAudio once
+    cur_fp[0] = ("USB Headset", "Built-in Mic")
+    assert cap_mod._sync_portaudio_devices(force=False) is True and refreshed["n"] == 1
+    assert cap_mod._sync_portaudio_devices(force=False) is False and refreshed["n"] == 1
+
+    # Named device fails open -> falls back cleanly to system default (None) without needing refresh
+    def _fail_named(*, device, **kw):
         opened_devs.append(device)
         if device == 1:
-            raise RuntimeError("DirectSound error -2005401480")
+            raise RuntimeError("device unplugged")
         return OkStream()
 
-    monkeypatch.setattr("sounddevice.InputStream", _fail_ds)
-    cap_fb = AudioCapture()
+    monkeypatch.setattr("sounddevice.InputStream", _fail_named)
+    cap_fb = AudioCapture(device_name="USB Headset")
     assert cap_fb.start() is True
-    assert 1 in opened_devs and None in opened_devs and refreshed["n"] == 0
+    assert 1 in opened_devs and opened_devs[-1] is None and refreshed["n"] == 1
     cap_fb.stop()
 
-    # Case B: All devices fail until PortAudio refreshes once, then DirectSound succeeds
-    def _succeed_after_refresh(*, device, **kw):
-        if refreshed["n"] == 0:
-            raise RuntimeError("stale PortAudio table")
+    # Same-name reconnect failure (fingerprint unchanged) -> forced refresh recovers cleanly
+    before_rf = refreshed["n"]
+    def _succeed_after_force(*, device, **kw):
+        if refreshed["n"] == before_rf:
+            raise RuntimeError("stale audio handle")
         return OkStream()
 
-    monkeypatch.setattr("sounddevice.InputStream", _succeed_after_refresh)
+    monkeypatch.setattr("sounddevice.InputStream", _succeed_after_force)
     cap_rf = AudioCapture()
-    assert cap_rf.start() is True and refreshed["n"] == 1
+    assert cap_rf.start() is True and refreshed["n"] == before_rf + 1
     cap_rf.stop()
 
     # 4) VadSegmenter trims pure leading/trailing silence while retaining ~128ms padding

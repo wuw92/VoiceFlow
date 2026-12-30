@@ -133,6 +133,7 @@ class OpenAICompatProvider:
         self._lock = threading.Lock()
         self._session = None
         self._closed = False
+        self._omit_max_tokens = False
         self._consecutive_failures = 0
         self._cooldown_until = 0.0
         self._last_error_msg = ""
@@ -202,6 +203,17 @@ class OpenAICompatProvider:
             return "无法连接到该地址，请确认服务已启动"
         return "连接失败，请检查服务地址和网络"
 
+    def _reset_session(self) -> None:
+        """Drop pooled sockets after transport/connection failure or cooldown so next request reconnects cleanly."""
+        with self._lock:
+            sess = self._session
+            self._session = None
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:
+                pass
+
     def _post_chat(self, messages: List[Dict[str, str]], *, max_tokens: Optional[int] = None) -> str:
         sess = self._get_session()
         payload: Dict[str, Any] = {
@@ -209,14 +221,26 @@ class OpenAICompatProvider:
             "messages": messages,
             "temperature": 0.1,
         }
-        model_low = self._model.lower()
-        if max_tokens is not None and not model_low.startswith(("o1", "o3", "o4", "gpt-5")):
+        sent_max_tokens = max_tokens is not None and not self._omit_max_tokens
+        if sent_max_tokens:
             payload["max_tokens"] = int(max_tokens)
         resp = sess.post(
             self._endpoint_url,
             json=payload,
             timeout=self._timeout_sec,
         )
+        # Adapt universally to endpoints/models rejecting max_tokens (e.g. reasoning models, proxy aliases)
+        # instead of maintaining a fragile model-name prefix list.
+        if resp.status_code == 400 and sent_max_tokens:
+            err_body = (resp.text or "").lower()
+            if "max_tokens" in err_body or "max_completion_tokens" in err_body:
+                self._omit_max_tokens = True
+                payload.pop("max_tokens", None)
+                resp = sess.post(
+                    self._endpoint_url,
+                    json=payload,
+                    timeout=self._timeout_sec,
+                )
         resp.raise_for_status()
         data = resp.json()
         choices = data.get("choices") if isinstance(data, dict) else None
@@ -243,6 +267,8 @@ class OpenAICompatProvider:
             self._last_error_msg = ""
             return True, "连接成功"
         except Exception as e:
+            if getattr(e, "response", None) is None:
+                self._reset_session()
             friendly = self._friendly_error(e)
             self._last_error_msg = friendly
             return False, friendly
@@ -285,9 +311,12 @@ class OpenAICompatProvider:
                 out = out[len("<transcript>"):-len("</transcript>")].strip()
             return out
         except Exception as e:
+            if getattr(e, "response", None) is None:
+                self._reset_session()
             self._consecutive_failures += 1
             self._last_error_msg = self._friendly_error(e)
             if self._consecutive_failures >= 3:
+                self._reset_session()
                 self._cooldown_until = time.monotonic() + 30.0
                 logger.warning(f"[OpenAICompat] Endpoint failed 3x; bypassing for 30s ({e})")
             else:

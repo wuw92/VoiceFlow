@@ -876,3 +876,43 @@ def test_cross_window_delivery_does_not_block_on_earlier_slow_window(tmp_path):
         assert a2_done.wait(timeout=1.0)
     finally:
         ctl.stop()
+
+
+def test_hud_self_healing_restart_and_clipboard_owner_recreation(monkeypatch):
+    """StatusHUD auto-restarts after unexpected thread exit (but never after stop()); stale clip HWND recreates."""
+    from voiceflow.platform import win32 as win32_mod
+    from voiceflow.ui.hud import StatusHUD
+
+    # 1) StatusHUD restarts after unexpected exit when _allow_restart=True, and stays stopped after stop()
+    launches = {"n": 0}
+    hud = StatusHUD(enabled=True)
+    hud.enabled = True
+
+    def _fake_launch():
+        launches["n"] += 1
+        hud._started = True
+
+    monkeypatch.setattr(hud, "_launch_thread_locked", _fake_launch)
+    hud.start()
+    assert launches["n"] == 1
+    hud._started = False  # Simulate Win32 loop crash on display/DPI change
+    hud._last_restart_at = 0.0
+    hud.show_done()
+    assert launches["n"] == 2
+    hud.stop()
+    hud._started = False
+    hud._last_restart_at = 0.0
+    hud.show_done()
+    assert launches["n"] == 2  # Never restarts after explicit stop()
+
+    # 2) Stale _CLIP_OWNER_HWND (IsWindow -> False) is discarded and recreated cleanly
+    created = {"n": 0}
+    monkeypatch.setattr(win32_mod, "_CLIP_OWNER_HWND", 99999)
+    monkeypatch.setattr(win32_mod._U32, "IsWindow", lambda h: False)
+    monkeypatch.setattr(
+        win32_mod._U32,
+        "CreateWindowExW",
+        lambda *a: (created.__setitem__("n", created["n"] + 1) or 54321),
+    )
+    assert win32_mod._get_clip_owner_hwnd() == 54321
+    assert created["n"] == 1

@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 import queue
+import re
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
@@ -51,6 +52,9 @@ from voiceflow.polish.sanitizer import clean_disfluencies, sanitize_asr_text, tr
 from voiceflow.storage.eval_ring import EvalRingStore, EvalSampleMeta
 from voiceflow.storage.history import HistoryItem, RecentHistory
 from voiceflow.ui.hud import StatusHUD
+
+
+_ASR_CTX_TERM_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.\-+]{1,24}")
 
 
 @dataclass(frozen=True)
@@ -106,10 +110,23 @@ class DictationSession:
             raw = (self.asr_raw or "").strip()
         if not raw:
             return base
+        # Preserve technical/English terms recognized earlier in the same take so later VAD segments keep domain context.
+        parts: List[str] = [base] if base else []
+        seen = {t.lower() for t in _ASR_CTX_TERM_RE.findall(base)}
+        prior_terms: List[str] = []
+        for tok in _ASR_CTX_TERM_RE.findall(raw):
+            low = tok.lower()
+            if low not in seen:
+                seen.add(low)
+                prior_terms.append(tok)
+                if len(prior_terms) >= 10:
+                    break
+        if prior_terms:
+            parts.append(" ".join(prior_terms))
         tail = trim_trailing_period(raw[-18:].strip(), single_sentence_only=False).strip()
-        if not tail:
-            return base
-        return f"{base}, {tail}" if base else tail
+        if tail:
+            parts.append(tail)
+        return ", ".join(parts)
 
 
 class DictationController:
@@ -196,7 +213,7 @@ class DictationController:
         prov = self.active_provider
         if prov is not None:
             try:
-                prov.update_hotwords(primaries[:150])
+                prov.update_hotwords(self.lexicon.list_polish_hotwords(limit=150))
             except Exception:
                 pass
 
@@ -313,7 +330,7 @@ class DictationController:
             )
             if want_prov_key != self._provider_key:
                 new_prov = (
-                    OpenAICompatProvider.from_config(p, hotwords=self.lexicon.list_primary_hotwords(limit=150))
+                    OpenAICompatProvider.from_config(p, hotwords=self.lexicon.list_polish_hotwords(limit=150))
                     if want_prov_key is not None else None
                 )
                 if new_prov is not None:

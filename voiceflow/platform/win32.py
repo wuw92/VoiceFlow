@@ -190,6 +190,32 @@ def get_foreground_window_info() -> Tuple[int, int, str, str]:
     return hwnd, pid, app_name, title
 
 
+def _element_belongs_to_window(el_pid: int, el_hwnd: int, target_pid: int, target_hwnd: int) -> bool:
+    """
+    Verify a focused UIA element belongs to target_hwnd/target_pid, including multi-process
+    WebView2 / Electron / Tauri / Chromium renderer child processes (where el_pid != target_pid).
+    """
+    if not target_pid or not el_pid or el_pid == target_pid:
+        return True
+    if target_hwnd and el_hwnd:
+        try:
+            if int(_U32.GetAncestor(el_hwnd, _GA_ROOT) or 0) == target_hwnd:
+                return True
+        except Exception:
+            pass
+    try:
+        proc = psutil.Process(el_pid)
+        for _ in range(4):
+            proc = proc.parent()
+            if proc is None:
+                break
+            if proc.pid == target_pid:
+                return True
+    except Exception:
+        pass
+    return False
+
+
 # ==================== Dedicated single-thread COM UIA Worker ====================
 
 class _UiaContextWorker:
@@ -264,9 +290,12 @@ class _UiaContextWorker:
                     el = uia.GetFocusedElement()
                     if el is not None:
                         el_pid = int(getattr(el, "CurrentProcessId", 0) or 0)
+                        el_hwnd = int(getattr(el, "CurrentNativeWindowHandle", 0) or 0)
                         cur_hwnd = int(_U32.GetForegroundWindow() or 0)
-                        # Verify focused element belongs to the captured foreground window/process
-                        if (target_pid and el_pid and el_pid != target_pid) or (target_hwnd and cur_hwnd and cur_hwnd != target_hwnd):
+                        # Verify focused element belongs to the captured foreground window/process tree
+                        if (target_hwnd and cur_hwnd and cur_hwnd != target_hwnd) or not _element_belongs_to_window(
+                            el_pid, el_hwnd, target_pid, target_hwnd
+                        ):
                             el = None
                     if el is not None:
                         try:
@@ -403,6 +432,9 @@ _U32.CreateWindowExW.argtypes = [
 _U32.CreateWindowExW.restype = wintypes.HWND
 _U32.IsWindow.argtypes = [wintypes.HWND]
 _U32.IsWindow.restype = wintypes.BOOL
+_U32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+_U32.GetAncestor.restype = wintypes.HWND
+_GA_ROOT = 2
 _K32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 _K32.GetModuleHandleW.restype = wintypes.HMODULE
 

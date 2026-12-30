@@ -18,7 +18,8 @@ from voiceflow.input.hotkey_spec import normalize_hotkey
 from voiceflow.logging_setup import logger
 
 SETTINGS_PATH = DATA_DIR / "settings.json"
-SUPPORTED_ENGINES: Tuple[str, ...] = ("fun_asr_nano", "qwen3_asr", "sensevoice")
+SUPPORTED_ENGINES: Tuple[str, ...] = ("qwen3_asr", "fun_asr_nano", "x_asr")
+_LEGACY_ENGINE_MAP: Dict[str, str] = {"sensevoice": "x_asr"}
 _SAVE_LOCK = threading.Lock()
 _HW_CACHE_LOCK = threading.Lock()
 _HW_CACHE: Optional[Dict[str, Any]] = None
@@ -26,17 +27,17 @@ _HW_CACHE: Optional[Dict[str, Any]] = None
 
 @dataclass(frozen=True)
 class AsrConfig:
-    engine: str = "fun_asr_nano"       # "fun_asr_nano" | "qwen3_asr" | "sensevoice"
+    engine: str = "qwen3_asr"          # "qwen3_asr" | "fun_asr_nano" | "x_asr"
     language: str = "auto"             # "auto" | "zh" | "en" | "ja" | "ko" | "yue"
     use_gpu: bool = False
     idle_unload_minutes: int = 0       # 0 = keep resident; >0 auto-unloads VRAM/RAM when idle
-    vad_min_seg_sec: float = 2.4
-    vad_max_seg_sec: float = 9.0
-    vad_silence_ms: int = 420
+    vad_min_seg_sec: float = 4.5
+    vad_max_seg_sec: float = 12.0
+    vad_silence_ms: int = 580
     vad_threshold: float = 0.5
     vad_hard_overlap: float = 0.6
-    vad_trailing_min_seg_sec: float = 2.4
-    vad_trailing_silence_ms: int = 500
+    vad_trailing_min_seg_sec: float = 4.0
+    vad_trailing_silence_ms: int = 620
 
 
 @dataclass(frozen=True)
@@ -47,7 +48,7 @@ class PolishConfig:
     model: str = "gpt-4o-mini"
     timeout_sec: float = 2.5
     tier0_bypass: bool = True
-    tier0_max_chars: int = 24
+    tier0_max_chars: int = 80
     speculative_pause_sec: float = 0.50
     block_min_chars: int = 48
     context_enabled: bool = False      # Explicit opt-in for sending window/caret context externally
@@ -109,9 +110,10 @@ class AppConfig:
                 return default
 
         a = raw.get("asr") if isinstance(raw.get("asr"), dict) else {}
-        engine = str(a.get("engine", "fun_asr_nano")).lower()
+        engine = str(a.get("engine", "qwen3_asr")).lower()
+        engine = _LEGACY_ENGINE_MAP.get(engine, engine)
         if engine not in SUPPORTED_ENGINES:
-            engine = "fun_asr_nano"
+            engine = "qwen3_asr"
         if "use_gpu" in a and "idle_unload_minutes" in a:
             auto_gpu, auto_idle = False, 0
         else:
@@ -121,13 +123,13 @@ class AppConfig:
             language=str(a.get("language", "auto")) or "auto",
             use_gpu=bool(a["use_gpu"]) if "use_gpu" in a else auto_gpu,
             idle_unload_minutes=_clamp_i(a.get("idle_unload_minutes", auto_idle), 0, 120, auto_idle),
-            vad_min_seg_sec=_clamp_f(a.get("vad_min_seg_sec", 2.4), 1.5, 12.0, 2.4),
-            vad_max_seg_sec=_clamp_f(a.get("vad_max_seg_sec", 9.0), 6.0, 30.0, 9.0),
-            vad_silence_ms=_clamp_i(a.get("vad_silence_ms", 420), 200, 2000, 420),
+            vad_min_seg_sec=_clamp_f(a.get("vad_min_seg_sec", 4.5), 1.5, 12.0, 4.5),
+            vad_max_seg_sec=_clamp_f(a.get("vad_max_seg_sec", 12.0), 6.0, 30.0, 12.0),
+            vad_silence_ms=_clamp_i(a.get("vad_silence_ms", 580), 200, 2000, 580),
             vad_threshold=_clamp_f(a.get("vad_threshold", 0.5), 0.1, 0.9, 0.5),
             vad_hard_overlap=_clamp_f(a.get("vad_hard_overlap", 0.6), 0.0, 2.0, 0.6),
-            vad_trailing_min_seg_sec=_clamp_f(a.get("vad_trailing_min_seg_sec", 2.4), 1.5, 12.0, 2.4),
-            vad_trailing_silence_ms=_clamp_i(a.get("vad_trailing_silence_ms", 500), 250, 2500, 500),
+            vad_trailing_min_seg_sec=_clamp_f(a.get("vad_trailing_min_seg_sec", 4.0), 1.5, 12.0, 4.0),
+            vad_trailing_silence_ms=_clamp_i(a.get("vad_trailing_silence_ms", 620), 250, 2500, 620),
         )
 
         p = raw.get("polish") if isinstance(raw.get("polish"), dict) else {}
@@ -140,7 +142,7 @@ class AppConfig:
             model=model,
             timeout_sec=_clamp_f(p.get("timeout_sec", 2.5), 1.0, 15.0, 2.5),
             tier0_bypass=bool(p.get("tier0_bypass", True)),
-            tier0_max_chars=_clamp_i(p.get("tier0_max_chars", 24), 0, 80, 24),
+            tier0_max_chars=_clamp_i(p.get("tier0_max_chars", 80), 0, 200, 80),
             speculative_pause_sec=_clamp_f(p.get("speculative_pause_sec", 0.50), 0.25, 3.0, 0.50),
             block_min_chars=_clamp_i(p.get("block_min_chars", 48), 25, 200, 48),
             context_enabled=bool(p.get("context_enabled", False)),
@@ -186,7 +188,7 @@ def derive_engine_policy(engine: str, hw: Optional[Dict[str, Any]] = None) -> Tu
     """Single source of truth for hardware-adaptive (use_gpu, idle_unload_minutes) per engine."""
     info = hw if hw is not None else detect_hardware()
     has_gpu = bool(info.get("has_discrete_gpu"))
-    if (engine or "").lower() == "sensevoice" or not has_gpu:
+    if (engine or "").lower() == "x_asr" or not has_gpu:
         return False, 0
     return True, 30
 
@@ -196,7 +198,7 @@ def load_config(path: Path = SETTINGS_PATH) -> AppConfig:
     Load user settings from %LOCALAPPDATA%\\VoiceFlow\\settings.json.
     First-boot defaults are local-first and hardware-aware:
     - Discrete-GPU PC: Qwen3-ASR-1.7B + Vulkan GPU + 30-minute idle VRAM release.
-    - CPU-only PC    : Fun-ASR-Nano + CPU.
+    - Standard CPU PC: Qwen3-ASR-1.7B + CPU (falls back to X-ASR on <4-core / <8GB machines).
     """
     if not path.is_file():
         hw = detect_hardware()
@@ -284,7 +286,7 @@ def detect_hardware(force_refresh: bool = False) -> Dict[str, Any]:
         "discrete_gpus": discrete_gpus,
         "has_discrete_gpu": has_discrete_gpu,
         "recommended_llama_backend": recommended_backend,
-        "recommended_engine": "qwen3_asr" if has_discrete_gpu else "fun_asr_nano",
+        "recommended_engine": "qwen3_asr" if (has_discrete_gpu or (cpu_physical >= 4 and ram_gb >= 8.0)) else "x_asr",
     }
     with _HW_CACHE_LOCK:
         _HW_CACHE = dict(info)

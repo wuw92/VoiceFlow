@@ -394,7 +394,7 @@ def test_b1_1_failed_model_load_preserves_previous_engine_and_surfaces_load_erro
     m = tmp_path / "models"
     r = tmp_path / "runtime"
     (m / "Fun-ASR-Nano").mkdir(parents=True)
-    (m / "SenseVoice-Small").mkdir(parents=True)
+    (m / "X-ASR").mkdir(parents=True)
     (r / "llama").mkdir(parents=True)
     (m / "silero_vad.onnx").write_bytes(b"x" * 2048)
     for f in ("llama.dll", "ggml.dll", "ggml-base.dll"):
@@ -406,8 +406,13 @@ def test_b1_1_failed_model_load_preserves_previous_engine_and_surfaces_load_erro
         "tokens.txt",
     ):
         (m / "Fun-ASR-Nano" / f).write_bytes(b"x" * 2048)
-    for f in ("SenseVoice-Encoder.fp16.onnx", "SenseVoice-CTC.fp16.onnx", "tokenizer.bpe.model"):
-        (m / "SenseVoice-Small" / f).write_bytes(b"x" * 2048)
+    for f in (
+        "encoder-epoch-99-avg-1.int8.onnx",
+        "decoder-epoch-99-avg-1.onnx",
+        "joiner-epoch-99-avg-1.int8.onnx",
+        "tokens.txt",
+    ):
+        (m / "X-ASR" / f).write_bytes(b"x" * 2048)
 
     class OkAsr:
         name = "fun_asr_nano"
@@ -416,7 +421,7 @@ def test_b1_1_failed_model_load_preserves_previous_engine_and_surfaces_load_erro
         def close(self): pass
 
     def _factory(name, **kw):
-        if name == "sensevoice":
+        if name == "x_asr":
             raise RuntimeError("corrupt onnx")
         return OkAsr()
 
@@ -430,18 +435,18 @@ def test_b1_1_failed_model_load_preserves_previous_engine_and_surfaces_load_erro
         assert ctl.asr.wait_ready(timeout=3.0)
         assert ctl.asr.current_engine_name == "fun_asr_nano"
 
-        res = ctl.select_or_install_model("sensevoice")
+        res = ctl.select_or_install_model("x_asr")
         assert res["action"] == "loading"
         deadline = time.monotonic() + 3.0
-        while ctl.asr.failed_engine_name != "sensevoice" and time.monotonic() < deadline:
+        while ctl.asr.failed_engine_name != "x_asr" and time.monotonic() < deadline:
             time.sleep(0.02)
 
-        assert ctl.asr.failed_engine_name == "sensevoice"
+        assert ctl.asr.failed_engine_name == "x_asr"
         assert ctl.asr.current_engine_name == "fun_asr_nano"
         assert ctl.config.asr.engine == "fun_asr_nano"
         rows = {row["id"]: row for row in ctl.list_model_rows()}
         assert rows["fun_asr_nano"]["state"] == "active"
-        assert rows["sensevoice"]["state"] == "load_error"
+        assert rows["x_asr"]["state"] == "load_error"
     finally:
         ctl.stop()
 
@@ -489,9 +494,14 @@ def test_unified_model_rows_and_field_level_settings_patch(tmp_path):
     """Unified Settings API: /api/models, /api/models/delete, field-level /api/settings, and removed /api/profile."""
     m = tmp_path / "models"
     r = tmp_path / "runtime"
-    (m / "SenseVoice-Small").mkdir(parents=True)
-    for f in ("SenseVoice-Encoder.fp16.onnx", "SenseVoice-CTC.fp16.onnx", "tokenizer.bpe.model"):
-        (m / "SenseVoice-Small" / f).write_bytes(b"x" * 2048)
+    (m / "X-ASR").mkdir(parents=True)
+    for f in (
+        "encoder-epoch-99-avg-1.int8.onnx",
+        "decoder-epoch-99-avg-1.onnx",
+        "joiner-epoch-99-avg-1.int8.onnx",
+        "tokens.txt",
+    ):
+        (m / "X-ASR" / f).write_bytes(b"x" * 2048)
 
     cfg = merge_config_patch(AppConfig(), {"polish": {"enabled": False, "api_key": "sk-secret-keep"}})
     ctl = DictationController(cfg=cfg, models_dir=m, enable_hw_io=False)
@@ -533,12 +543,12 @@ def test_unified_model_rows_and_field_level_settings_patch(tmp_path):
         assert exc.value.code == 404
 
         # 3) Deleting inactive installed model removes its directory
-        assert (m / "SenseVoice-Small").exists()
-        del_res = _post("/api/models/delete", {"id": "sensevoice"})
+        assert (m / "X-ASR").exists()
+        del_res = _post("/api/models/delete", {"id": "x_asr"})
         assert del_res["ok"] is True
-        assert not (m / "SenseVoice-Small").exists()
+        assert not (m / "X-ASR").exists()
         rows = {row["id"]: row for row in del_res["models"]}
-        assert rows["sensevoice"]["state"] == "not_installed"
+        assert rows["x_asr"]["state"] == "not_installed"
     finally:
         web.stop()
         ctl.stop()
@@ -916,3 +926,19 @@ def test_hud_self_healing_restart_and_clipboard_owner_recreation(monkeypatch):
     )
     assert win32_mod._get_clip_owner_hwnd() == 54321
     assert created["n"] == 1
+
+    # 3) Multi-process WebView2/Electron UIA ownership accepts child renderer windows/PIDs and rejects unrelated apps
+    monkeypatch.setattr(win32_mod._U32, "GetAncestor", lambda h, fl: 777 if h == 888 else 0)
+    assert win32_mod._element_belongs_to_window(el_pid=2002, el_hwnd=888, target_pid=1001, target_hwnd=777) is True
+    assert win32_mod._element_belongs_to_window(el_pid=999999, el_hwnd=111, target_pid=1001, target_hwnd=777) is False
+
+    # 4) current_asr_context retains technical terms from earlier in a long take (beyond the 18-char tail)
+    from voiceflow.controller import DictationSession, _RuntimeSnapshot
+    sess = DictationSession(
+        take_id="ctx1", hud_gen=1, runtime=_RuntimeSnapshot(cfg=AppConfig(), provider=None),
+        target=WindowSnapshot(), asr_context="Copilot",
+        audio_q=__import__("queue").Queue(), polisher=None, eval_allowed=False, eval_gen=0,
+        asr_raw="我们基于这两个PR和PowerShell脚本做了很长很长的一段测试然后继续讨论后面的问题",
+    )
+    asr_ctx = sess.current_asr_context()
+    assert "PR" in asr_ctx and "PowerShell" in asr_ctx and "继续讨论后面的问题" in asr_ctx

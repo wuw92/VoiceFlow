@@ -137,7 +137,7 @@ class LexiconStore:
             return list(self._raw_lines)
 
     def list_primary_hotwords(self, limit: int = 150) -> List[str]:
-        """Return deduplicated canonical primary hotwords for full LLM prompt injection."""
+        """Return deduplicated canonical primary hotwords for offline ASR CTC/prompt boosting."""
         with self._lock:
             lines = list(self._raw_lines)
         out: List[str] = []
@@ -151,6 +151,30 @@ class LexiconStore:
                 out.append(primary)
                 if len(out) >= limit:
                     break
+        return out
+
+    def list_polish_hotwords(self, limit: int = 150) -> List[str]:
+        """Return deduplicated hotwords with optional '|' misrecognition aliases for LLM System Prompt."""
+        with self._lock:
+            lines = list(self._raw_lines)
+        out: List[str] = []
+        seen: set[str] = set()
+        for line in lines:
+            body = line.split("~~~", 1)[0].strip()
+            if not body:
+                continue
+            parts = [p.strip() for p in body.split("|") if p.strip()]
+            if not parts:
+                continue
+            primary = parts[0]
+            key = primary.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            aliases = [a for a in parts[1:4] if a.lower() != key]
+            out.append(f"{primary}(误听: {'/'.join(aliases)})" if aliases else primary)
+            if len(out) >= limit:
+                break
         return out
 
     def save_hotwords(self, lines: List[str]) -> List[str]:

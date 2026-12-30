@@ -117,6 +117,13 @@ class PhonemeCorrector:
             for approx_end_idx in approx_end_indices:
                 for hw_phonemes in self.hotwords[hw]:
                     hw_compare = [p.info[:5] for p in hw_phonemes]
+                    # 1-2 char CJK terms/aliases have so few syllables that 1 unrelated consonant diff
+                    # already scores ~0.75-0.80 (e.g. '后课' falsely matching '后的'); require near-exact match.
+                    is_short_zh = (
+                        all(p.lang == "zh" for p in hw_phonemes)
+                        and sum(1 for p in hw_phonemes if p.is_word_start) <= 2
+                    )
+                    min_replace_score = max(self.threshold, 0.86) if is_short_zh else self.threshold
 
                     # [性能优化] 仅在 FastRAG 预测的结束位置附近进行搜索
                     # 窗口大小：热词长度 + 左右各 5 个音素的缓冲
@@ -142,7 +149,7 @@ class PhonemeCorrector:
                         origin_val = text[char_start:char_end]
 
                         # 分类到 matches 和 similars
-                        if score >= self.threshold:
+                        if score >= min_replace_score:
                             matches.append(res)
 
                         # 所有超过相似度阈值的都记入 similars（用于提示）

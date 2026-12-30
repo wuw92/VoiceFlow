@@ -33,11 +33,14 @@ _CONTINUATION_STARTERS = (
 )
 _CLAUSE_SPLIT_RE = re.compile(r"[，,。！？!?；：\r\n]")
 
-# Signs that an utterance benefits from LLM polishing
-_LLM_TRIGGER_FILLERS_RE = re.compile(r"(?:^|[，,。！？\s])(?:呃+|嗯+|额+|那个|就是说|怎么说呢|然后的话)(?:$|[，,。！？\s])")
-_SELF_CORRECTION_RE = re.compile(r"(?:不对|不是|我是说|重说|改成|应该是|算了)")
+# Signs that an utterance genuinely benefits from LLM polishing (strict on-demand routing)
+_LLM_TRIGGER_FILLERS_RE = re.compile(r"(?:^|[，,。！？\s])(?:呃+|嗯+|额+|哎+呦?|那个|就是说|怎么说呢|然后的话)(?:$|[，,。！？\s])")
+_SELF_CORRECTION_RE = re.compile(r"(?:不对|不是不是|(?<![是而并可要])不是(?![吗呢吧么的])|我是说|重说|改成|应该是|算了)")
 _STUTTER_RE = re.compile(r"([\u4e00-\u9fff]{2,4})[，,\s]*\1")
 _ASCII_TOKEN_RE = re.compile(r"[A-Za-z]{2,}")
+_MULTI_LOWER_ASCII_RE = re.compile(r"(?<![A-Za-z])[a-z]{2,}(?:\s+[a-z]{2,})+(?![A-Za-z])")
+_INTERNAL_PUNCT_RE = re.compile(r"[，,。！？!?；;：:]")
+_FILLER_ONLY_RE = re.compile(r"^(?:嗯+|呃+|额+|啊+|哎+|唉+|诶+|欸+|哦+|嗯哼|那个|就是|うん)+$")
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 _CJK_TO_ASCII_RE = re.compile(r"([\u4e00-\u9fff])([A-Za-z])")
 _ASCII_TO_CJK_RE = re.compile(r"([A-Za-z])([\u4e00-\u9fff])")
@@ -182,30 +185,39 @@ def trim_trailing_period(text: str, *, single_sentence_only: bool = True) -> str
     return body
 
 
-def needs_llm_polish(text: str, *, max_clean_chars: int = 24) -> Tuple[bool, str]:
+def is_filler_only(text: str) -> bool:
+    """Return True if text contains only isolated spoken filler(s) and punctuation (e.g. '嗯。', 'うん。')."""
+    s = sanitize_asr_text(text)
+    if not s:
+        return True
+    core = re.sub(r"[\s，,。！？!?；：、.~…]+", "", s)
+    return not core or bool(_FILLER_ONLY_RE.fullmatch(core))
+
+
+def needs_llm_polish(text: str, *, max_clean_chars: int = 80) -> Tuple[bool, str]:
     """
-    Tier-0 fast-path router:
-    Returns (needs_llm, reason). Clean short sentences bypass LLM completely for <1ms latency.
+    Strict on-demand Tier-0 router:
+    Returns (needs_llm, reason). Clean, well-punctuated utterances up to max_clean_chars
+    bypass cloud HTTP polish in <1ms; LLM runs only for fillers, self-corrections, stutters,
+    suspected split lowercase English terms, unpunctuated long run-ons, or long paragraphs.
     """
     s = sanitize_asr_text(text)
     if not s:
         return False, "empty"
     if max_clean_chars <= 0:
         return True, "tier0_disabled"
-    if len(s) > max_clean_chars:
-        return True, "length_exceeds_tier0"
     if _LLM_TRIGGER_FILLERS_RE.search(s):
         return True, "filler_detected"
     if _SELF_CORRECTION_RE.search(s):
         return True, "self_correction"
     if _STUTTER_RE.search(s):
         return True, "phrase_stutter"
-    # In short clean CJK+English utterances, only call LLM when lowercase ASCII tokens may need casing/spelling repair
-    # (already-capitalized terms like App/Remote/GitHub or clean short English sentences bypass in <1ms).
-    if _CJK_CHAR_RE.search(s):
-        tokens = _ASCII_TOKEN_RE.findall(s)
-        if any(tok.islower() for tok in tokens):
-            return True, "english_tech_term"
+    if _CJK_CHAR_RE.search(s) and _MULTI_LOWER_ASCII_RE.search(s):
+        return True, "english_tech_term"
+    if len(s) > 28 and not _INTERNAL_PUNCT_RE.search(s[:-1]):
+        return True, "missing_punctuation"
+    if len(s) > max_clean_chars:
+        return True, "length_exceeds_tier0"
     return False, "clean_tier0_bypass"
 
 

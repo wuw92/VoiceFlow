@@ -28,5 +28,7 @@ class ASREngineConfig:
     llm_use_gpu: bool = True
     dml_pad_to: int = 40
     n_ctx: int = 2048
+    n_threads: int = 0
+    n_threads_batch: int = 0
     chunk_size: float = 40.0
     verbose: bool = True

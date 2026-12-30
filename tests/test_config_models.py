@@ -60,25 +60,31 @@ def test_config_persistence_presets_and_vulkan_catalog(tmp_path):
     loaded = load_config(cfg_path)
     assert loaded == cfg
 
-    # Discrete GPU hardware derives GPU + 10m idle VRAM unload for Qwen3-ASR; CPU keeps use_gpu=False
+    # Discrete GPU hardware derives GPU + 30m idle VRAM unload for Qwen3-ASR; X-ASR stays CPU-only
     assert derive_engine_policy("qwen3_asr", hw={"has_discrete_gpu": True}) == (True, 30)
     assert derive_engine_policy("fun_asr_nano", hw={"has_discrete_gpu": False}) == (False, 0)
-    assert derive_engine_policy("sensevoice", hw={"has_discrete_gpu": True}) == (False, 0)
+    assert derive_engine_policy("x_asr", hw={"has_discrete_gpu": True}) == (False, 0)
     assert loaded.polish.enabled is False and loaded.polish.context_enabled is False
+
+    # Legacy "sensevoice" settings migrate seamlessly to "x_asr"
+    migrated = AppConfig.from_dict({"asr": {"engine": "sensevoice", "use_gpu": False, "idle_unload_minutes": 0}})
+    assert migrated.asr.engine == "x_asr"
 
     # Runtime catalog adapts CPU vs Vulkan zip URL
     cat_cpu = build_asset_catalog(tmp_path / "m", tmp_path / "r", llama_backend="cpu")
     cat_vk = build_asset_catalog(tmp_path / "m", tmp_path / "r", llama_backend="vulkan")
     assert "win-cpu-x64.zip" in cat_cpu["llama_runtime"].urls[0]
     assert "win-vulkan-x64.zip" in cat_vk["llama_runtime"].urls[0]
+    assert cat_cpu["x_asr"].archive_format == "tar.bz2"
 
     # Missing asset detection & unified 3-row model view
     mm = ModelManager(models_dir=tmp_path / "m", runtime_dir=tmp_path / "r")
     missing = mm.missing_assets_for_config({"asr": {"engine": "qwen3_asr"}})
     assert set(missing) == {"silero_vad", "llama_runtime", "qwen3_asr"}
-    rows = mm.get_model_rows(active_engine="", recommended_engine="fun_asr_nano")
-    assert [r["id"] for r in rows] == ["fun_asr_nano", "qwen3_asr", "sensevoice"]
-    assert rows[0]["recommended"] is True and rows[0]["state"] == "not_installed" and rows[0]["download_mb"] > 600
+    assert set(mm.missing_assets_for_config({"asr": {"engine": "x_asr"}})) == {"silero_vad", "x_asr"}
+    rows = mm.get_model_rows(active_engine="", recommended_engine="qwen3_asr")
+    assert [r["id"] for r in rows] == ["qwen3_asr", "fun_asr_nano", "x_asr"]
+    assert rows[0]["recommended"] is True and rows[0]["state"] == "not_installed" and rows[0]["download_mb"] > 1000
 
 
 def test_win32_helpers_and_eval_ring_eviction(tmp_path):
@@ -137,28 +143,56 @@ def test_github_release_mirrors_and_sync_model_download(tmp_path, monkeypatch):
     # Sync downloader skips already-installed assets and respects existing settings.json engine
     m = tmp_path / "models"
     r = tmp_path / "runtime"
-    (m / "SenseVoice-Small").mkdir(parents=True)
+    (m / "X-ASR").mkdir(parents=True)
     (m / "silero_vad.onnx").write_bytes(b"v" * 2048)
-    for f in ("SenseVoice-Encoder.fp16.onnx", "SenseVoice-CTC.fp16.onnx", "tokenizer.bpe.model"):
-        (m / "SenseVoice-Small" / f).write_bytes(b"s" * 2048)
+    for f in (
+        "encoder-epoch-99-avg-1.int8.onnx",
+        "decoder-epoch-99-avg-1.onnx",
+        "joiner-epoch-99-avg-1.int8.onnx",
+        "tokens.txt",
+    ):
+        (m / "X-ASR" / f).write_bytes(b"s" * 2048)
 
     cfg_path = tmp_path / "settings.json"
-    save_config(merge_config_patch(AppConfig(), {"asr": {"engine": "sensevoice"}}), cfg_path)
+    save_config(merge_config_patch(AppConfig(), {"asr": {"engine": "x_asr"}}), cfg_path)
 
     mm = ModelManager(models_dir=m, runtime_dir=r)
     res_ready = mm.download_recommended_sync(settings_path=cfg_path)
-    assert res_ready["ok"] is True and res_ready["engine"] == "sensevoice" and res_ready["already_ready"] is True
+    assert res_ready["ok"] is True and res_ready["engine"] == "x_asr" and res_ready["already_ready"] is True
 
     # Absent settings.json falls back to hardware recommendation; download failure returns ok=False non-blockingly
     monkeypatch.setattr(mm, "_download_one", lambda spec, backend, on_progress_cb=None: False)
     res_hw = mm.download_recommended_sync(settings_path=tmp_path / "missing_settings.json")
-    assert res_hw["ok"] is False and res_hw["engine"] in ("fun_asr_nano", "qwen3_asr")
+    assert res_hw["ok"] is False and res_hw["engine"] in ("qwen3_asr", "fun_asr_nano", "x_asr")
     res_fail = mm.download_recommended_sync(model_id="qwen3_asr", settings_path=cfg_path)
     assert res_fail["ok"] is False and "qwen3_asr" in res_fail["failed"]
 
     with pytest.raises(ValueError):
         mm.download_recommended_sync(model_id="invalid_model", settings_path=cfg_path)
     assert _cli_main(["--model", "invalid_model", "--quiet"]) == 2
+
+    # Staged tar.bz2 extraction validates required files and rejects path traversal
+    import io, tarfile
+    from voiceflow.models_manager import _safe_extract_staged
+
+    good_tar = tmp_path / "x_asr.tar.bz2"
+    with tarfile.open(good_tar, "w:bz2") as tf:
+        for name in ("sub/a.onnx", "sub/tokens.txt"):
+            info = tarfile.TarInfo(name=name)
+            payload = b"ok-data"
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+    dest = tmp_path / "extracted_x_asr"
+    _safe_extract_staged(good_tar, dest, ("a.onnx", "tokens.txt"), archive_format="tar.bz2")
+    assert (dest / "a.onnx").read_bytes() == b"ok-data" and (dest / "tokens.txt").is_file()
+
+    bad_tar = tmp_path / "bad.tar.bz2"
+    with tarfile.open(bad_tar, "w:bz2") as tf:
+        info = tarfile.TarInfo(name="../escape.onnx")
+        info.size = 4
+        tf.addfile(info, io.BytesIO(b"evil"))
+    with pytest.raises(RuntimeError, match="Unsafe archive path"):
+        _safe_extract_staged(bad_tar, tmp_path / "bad_out", ("escape.onnx",), archive_format="tar.bz2")
 
 
 def test_named_event_ipc_activate_and_quit():
@@ -199,9 +233,9 @@ def test_startup_avoids_hardware_probe_for_persisted_config(tmp_path, monkeypatc
     monkeypatch.setattr("voiceflow.models_manager.detect_hardware", _boom)
 
     cfg = AppConfig.from_dict(AppConfig().to_dict())
-    assert cfg.asr.engine == "fun_asr_nano"
+    assert cfg.asr.engine == "qwen3_asr"
 
     mm = ModelManager(models_dir=tmp_path / "m", runtime_dir=tmp_path / "r")
-    assert mm.is_installed("fun_asr_nano") is False
+    assert mm.is_installed("qwen3_asr") is False
     assert mm.is_installed("llama_runtime") is False
-    assert set(mm.missing_assets_for_config(cfg.to_dict())) == {"silero_vad", "llama_runtime", "fun_asr_nano"}
+    assert set(mm.missing_assets_for_config(cfg.to_dict())) == {"silero_vad", "llama_runtime", "qwen3_asr"}

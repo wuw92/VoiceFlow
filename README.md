@@ -5,13 +5,13 @@
 ## 安装与使用
 
 1. 从 [Releases](https://github.com/wuw92/VoiceFlow/releases/latest) 下载 `VoiceFlow-win-x64.zip`（Windows 10 / 11 x64，无需安装 Python 或 Git）。
-2. 解压后双击 `install.bat`，程序将安装到 `%LOCALAPPDATA%\Programs\VoiceFlow\`，自动按本机硬件下载推荐模型（独显默认 Vulkan + `Qwen3-ASR`，无独显默认 CPU + `Fun-ASR-Nano`），并创建桌面与开始菜单快捷方式。
+2. 解压后双击 `install.bat`，程序将安装到 `%LOCALAPPDATA%\Programs\VoiceFlow\`，自动按本机硬件下载推荐模型（默认 `Qwen3-ASR`，独显自动启用 Vulkan 加速，低配机自动回退 130 MB `X-ASR`），并创建桌面与开始菜单快捷方式。
 3. 再次双击快捷方式或点击系统托盘图标可打开设置页（切换模型、修改快捷键、管理常用词与历史记录）。升级时重新解压并运行 `install.bat` 即可。
 
 ```powershell
 .\install.bat -Autostart            # 登录 Windows 时自动启动
 .\install.bat -SkipModels -NoLaunch # 暂不下载模型与启动
-.\install.bat -Model sensevoice     # 指定模型：fun_asr_nano / qwen3_asr / sensevoice
+.\install.bat -Model x_asr          # 指定模型：qwen3_asr / fun_asr_nano / x_asr
 .\uninstall.bat                     # 卸载程序（默认保留个人数据与模型）
 .\uninstall.bat -RemoveData         # 卸载并删除默认数据目录（也可用 -All）
 ```

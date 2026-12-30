@@ -636,7 +636,7 @@ def test_result_integrator_class_and_instance_calls_and_platform_boundary():
     assert tables["mod_code_map"]["ControlRight"]["token"] == "right_ctrl"
     assert tables["code_key_map"]["Space"] == "space"
 
-    # 2.2: Class-level call (SenseVoice default time_key='start') with hotword replacement & overlap filtering
+    # 2.2: Class-level call (default time_key='start') with hotword replacement & overlap filtering
     sv_greedy = [
         {"text": "我", "start": 0.00},
         {"text": "用", "start": 0.12},
@@ -956,3 +956,27 @@ def test_back_to_back_injected_keyup_rdp_keepalive_and_vad_silence_trim(monkeypa
     assert tail.has_speech is True
     # 15 speech frames + 4 head pad + 4 tail pad = 23 frames (vs 80 total frames)
     assert len(tail.samples) == 23 * 512
+
+
+def test_x_asr_fbank_padding_and_detokenization():
+    """Verify pure-NumPy KaldiFbank80, Zipformer2 length padding invariant, and CJK/Latin detokenization."""
+    from voiceflow.asr.vendor.x_asr import KaldiFbank80, _pad_zipformer_features, detokenize_x_asr_tokens
+
+    fb = KaldiFbank80()
+    # 1.0s sine wave @ 16 kHz -> 100 frames x 80 finite float32 bins
+    wav = (np.sin(2.0 * np.pi * 440.0 * np.arange(16000, dtype=np.float32) / 16000.0) * 0.25).astype(np.float32)
+    feat = fb.extract(wav)
+    assert feat.shape == (100, 80) and feat.dtype == np.float32 and np.all(np.isfinite(feat))
+    assert fb.extract(np.zeros(0, dtype=np.float32)).shape == (0, 80)
+
+    # Very short and arbitrary feature lengths pad to T >= 23 with ((T - 7) // 2) % 8 == 0
+    for raw_t in (1, 7, 23, 24, 100, 255):
+        padded = _pad_zipformer_features(np.zeros((raw_t, 80), dtype=np.float32))
+        pt = padded.shape[0]
+        assert pt >= max(raw_t, 23) and ((pt - 7) // 2) % 8 == 0
+
+    # SentencePiece U+2581 tokens drop CJK/punctuation spaces while preserving multi-word English spaces
+    toks = ["▁我", "▁们", "▁，", "▁增", "▁加", "▁sub", "▁session", "▁和", "▁hook", "▁。"]
+    assert detokenize_x_asr_tokens(toks) == "我们，增加sub session和hook。"
+    assert detokenize_x_asr_tokens([]) == ""
+

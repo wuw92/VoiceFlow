@@ -14,6 +14,7 @@ from voiceflow.config import PolishConfig
 from voiceflow.logging_setup import logger
 from voiceflow.polish.sanitizer import (
     clean_disfluencies,
+    is_filler_only,
     join_text_fragments,
     needs_llm_polish,
     smooth_seam_period,
@@ -49,6 +50,8 @@ def stitch_polished_blocks(parts: List[str]) -> str:
             continue
         if not out:
             out = p
+            continue
+        if is_filler_only(p):
             continue
 
         max_ov = min(6, len(out), len(p))
@@ -299,6 +302,10 @@ class SessionPolisher:
             if self._spec_timer is not None:
                 self._spec_timer.cancel()
                 self._spec_timer = None
+            # Drop isolated filler-only trailing fragment ('嗯。'/'うん。') when earlier speech exists
+            # instead of paying an HTTP round-trip only to trigger an empty_output guardrail fallback.
+            if tail and is_filler_only(tail) and (self._block_futures or self._pending_parts):
+                tail = ""
             if tail:
                 self._pending_parts.append(tail)
                 if tail_candidates:

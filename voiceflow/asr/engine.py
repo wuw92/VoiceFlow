@@ -1,5 +1,5 @@
 # coding: utf-8
-"""Minimal AsrEngine protocol, Fun-ASR-Nano / Qwen3-ASR / SenseVoice adapters, and serial AsrWorker."""
+"""Minimal AsrEngine protocol, Qwen3-ASR / Fun-ASR-Nano / X-ASR adapters, and serial AsrWorker."""
 
 from __future__ import annotations
 
@@ -103,38 +103,29 @@ class FunAsrNanoEngine:
             self._pipeline = None
 
 
-class SenseVoiceEngine:
-    """Adapter around vendored SenseVoice-Small-ONNX inference runtime."""
+class XAsrEngine:
+    """Adapter around pure-ONNX X-ASR Zipformer2 Transducer (ultra-fast 130MB zh-en + punctuation)."""
 
-    name = "sensevoice"
+    name = "x_asr"
 
     def __init__(self, model_dir: Path, *, use_gpu: bool = False, hotwords: Optional[List[str]] = None):
-        from voiceflow.asr.vendor.sensevoice.engine import SenseVoiceInference
-        from voiceflow.asr.vendor.sensevoice.schema import ASREngineConfig
+        from voiceflow.asr.vendor.x_asr import XAsrInference
 
-        cfg = ASREngineConfig(
-            encoder_path=str(model_dir / "SenseVoice-Encoder.fp16.onnx"),
-            decoder_path=str(model_dir / "SenseVoice-CTC.fp16.onnx"),
-            tokenizer_path=str(model_dir / "tokenizer.bpe.model"),
-            onnx_provider="cpu",
-            hotwords=list(hotwords or []),
-            itn=True,
-        )
-        self._engine = SenseVoiceInference(cfg)
+        self._engine = XAsrInference(model_dir)
 
     def transcribe(self, samples: np.ndarray, *, context: str = "", language: str = "auto") -> str:
         if samples is None or len(samples) == 0:
             return ""
-        lid = (language or "auto").lower()
-        res = self._engine.recognize(samples.astype(np.float32, copy=False), lid=lid, itn=True)
-        return (res.text or "").strip()
+        return self._engine.transcribe(samples)
 
     def update_hotwords(self, words: List[str]) -> None:
-        if self._engine:
-            self._engine.update_hotwords(list(words))
+        # X-ASR uses LexiconStore post-processing for hotword replacement
+        pass
 
     def close(self) -> None:
-        self._engine = None
+        if self._engine is not None:
+            self._engine.close()
+            self._engine = None
 
 
 _QWEN3_ASR_LANG = {
@@ -148,14 +139,16 @@ _QWEN3_ASR_LANG = {
 
 
 class Qwen3AsrEngine:
-    """Adapter around vendored Qwen3-ASR-1.7B-GGUF (recommended for discrete-GPU PCs via Vulkan)."""
+    """Adapter around vendored Qwen3-ASR-1.7B-GGUF (CPU or Vulkan GPU)."""
 
     name = "qwen3_asr"
 
     def __init__(self, model_dir: Path, *, use_gpu: bool = True, hotwords: Optional[List[str]] = None):
         from voiceflow.asr.vendor.qwen3_asr.asr import QwenASREngine as _QwenInternal
         from voiceflow.asr.vendor.qwen3_asr.schema import ASREngineConfig
+        import psutil
 
+        phys = psutil.cpu_count(logical=False) or 4
         cfg = ASREngineConfig(
             model_dir=str(model_dir),
             encoder_frontend_fn="qwen3_asr_encoder_frontend.onnx",
@@ -163,6 +156,8 @@ class Qwen3AsrEngine:
             llm_fn="qwen3_asr_llm.gguf",
             onnx_provider="CPU",
             llm_use_gpu=bool(use_gpu),
+            n_threads=min(6, phys),
+            n_threads_batch=phys,
             verbose=False,
         )
         self._engine = _QwenInternal(cfg)
@@ -202,12 +197,12 @@ def create_asr_engine(
     use_gpu: bool = False,
     hotwords: Optional[List[str]] = None,
 ) -> AsrEngine:
-    name = (engine_name or "fun_asr_nano").lower()
-    if name == "sensevoice":
-        return SenseVoiceEngine(models_dir / "SenseVoice-Small", use_gpu=use_gpu, hotwords=hotwords)
-    if name == "qwen3_asr":
-        return Qwen3AsrEngine(models_dir / "Qwen3-ASR-1.7B", use_gpu=use_gpu, hotwords=hotwords)
-    return FunAsrNanoEngine(models_dir / "Fun-ASR-Nano", use_gpu=use_gpu, hotwords=hotwords)
+    name = (engine_name or "qwen3_asr").lower()
+    if name == "x_asr":
+        return XAsrEngine(models_dir / "X-ASR", use_gpu=use_gpu, hotwords=hotwords)
+    if name == "fun_asr_nano":
+        return FunAsrNanoEngine(models_dir / "Fun-ASR-Nano", use_gpu=use_gpu, hotwords=hotwords)
+    return Qwen3AsrEngine(models_dir / "Qwen3-ASR-1.7B", use_gpu=use_gpu, hotwords=hotwords)
 
 
 def merge_transcript_segment(prev_text: str, seg_text: str, overlap: float = 0.0) -> Tuple[str, str]:

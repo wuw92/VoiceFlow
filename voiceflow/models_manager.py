@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import tarfile
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
@@ -44,7 +45,7 @@ class AssetSpec:
     required_files: tuple[str, ...]
     approx_mb: int
     urls: tuple[str, ...]
-    archive_format: str = "raw"  # "raw" | "zip"
+    archive_format: str = "raw"  # "raw" | "zip" | "tar.bz2"
     filename: str = ""           # for raw single-file assets
 
 
@@ -91,9 +92,26 @@ def build_asset_catalog(
             filename="silero_vad.onnx",
         ),
         AssetSpec(
+            id="qwen3_asr",
+            title="Qwen3-ASR",
+            description="中英混写高准确率（1.3 GB）",
+            kind="asr",
+            target_dir=models_dir / "Qwen3-ASR-1.7B",
+            required_files=(
+                "qwen3_asr_encoder_frontend.onnx",
+                "qwen3_asr_encoder_backend.onnx",
+                "qwen3_asr_llm.gguf",
+            ),
+            approx_mb=1345,
+            urls=_github_release_urls(
+                "https://github.com/HaujetZhao/CapsWriter-Offline/releases/download/models/Qwen3-ASR-1.7B-q4_k.zip"
+            ),
+            archive_format="zip",
+        ),
+        AssetSpec(
             id="fun_asr_nano",
             title="Fun-ASR-Nano",
-            description="中英混合听写",
+            description="中英混合听写，均衡档（795 MB）",
             kind="asr",
             target_dir=models_dir / "Fun-ASR-Nano",
             required_files=(
@@ -109,72 +127,82 @@ def build_asset_catalog(
             archive_format="zip",
         ),
         AssetSpec(
-            id="sensevoice",
-            title="SenseVoice",
-            description="资源占用较低",
+            id="x_asr",
+            title="X-ASR",
+            description="中英极速轻量（130 MB）",
             kind="asr",
-            target_dir=models_dir / "SenseVoice-Small",
+            target_dir=models_dir / "X-ASR",
             required_files=(
-                "SenseVoice-Encoder.fp16.onnx",
-                "SenseVoice-CTC.fp16.onnx",
-                "tokenizer.bpe.model",
+                "encoder-epoch-99-avg-1.int8.onnx",
+                "decoder-epoch-99-avg-1.onnx",
+                "joiner-epoch-99-avg-1.int8.onnx",
+                "tokens.txt",
             ),
-            approx_mb=413,
+            approx_mb=130,
             urls=_github_release_urls(
-                "https://github.com/HaujetZhao/CapsWriter-Offline/releases/download/models/Sensevoice-Small-ONNX.zip"
+                "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-zipformer-transducer-zh-en-punct-int8-2026-06-03.tar.bz2"
             ),
-            archive_format="zip",
-        ),
-        AssetSpec(
-            id="qwen3_asr",
-            title="Qwen3-ASR",
-            description="中英文识别，资源占用较高",
-            kind="asr",
-            target_dir=models_dir / "Qwen3-ASR-1.7B",
-            required_files=(
-                "qwen3_asr_encoder_frontend.onnx",
-                "qwen3_asr_encoder_backend.onnx",
-                "qwen3_asr_llm.gguf",
-            ),
-            approx_mb=1345,
-            urls=_github_release_urls(
-                "https://github.com/HaujetZhao/CapsWriter-Offline/releases/download/models/Qwen3-ASR-1.7B-q4_k.zip"
-            ),
-            archive_format="zip",
+            archive_format="tar.bz2",
         ),
     ]
     return {s.id: s for s in specs}
 
 
 def _safe_extract_staged(
-    zip_path: Path,
+    archive_path: Path,
     target_dir: Path,
     required_files: tuple[str, ...],
     keep_exts: Optional[tuple[str, ...]] = None,
+    archive_format: str = "zip",
 ) -> None:
     """
-    Safely extract into a temporary staging directory first, validate all required files exist
-    and are non-empty, then publish atomically into target_dir.
+    Safely extract zip or tar.bz2 into a temporary staging directory first, validate all required files
+    exist and are non-empty, then publish atomically into target_dir.
     """
     staging = target_dir.parent / f".staging_{target_dir.name}_{int(time.time() * 1000)}"
     if staging.exists():
         shutil.rmtree(staging, ignore_errors=True)
     staging.mkdir(parents=True, exist_ok=True)
+    staging_root = str(staging.resolve())
+
+    def _safe_dest(raw_name: str) -> Optional[Path]:
+        # Only take the basename (flat asset directories); reject traversal or hidden dotfiles
+        if ".." in Path(raw_name).parts:
+            raise RuntimeError(f"Unsafe archive path rejected: {raw_name}")
+        name = Path(raw_name).name
+        if not name or name.startswith("."):
+            return None
+        if keep_exts and not name.lower().endswith(keep_exts):
+            return None
+        dest = (staging / name).resolve()
+        if not str(dest).startswith(staging_root):
+            raise RuntimeError(f"Unsafe archive path rejected: {raw_name}")
+        return dest
+
     try:
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                name = Path(info.filename).name
-                if not name or name.startswith("."):
-                    continue
-                if keep_exts and not name.lower().endswith(keep_exts):
-                    continue
-                dest = (staging / name).resolve()
-                if not str(dest).startswith(str(staging.resolve())):
-                    raise RuntimeError(f"Unsafe zip path rejected: {info.filename}")
-                with zf.open(info, "r") as src, open(dest, "wb") as dst:
-                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+        if archive_format == "tar.bz2":
+            with tarfile.open(archive_path, "r:bz2") as tf:
+                for member in tf.getmembers():
+                    if not member.isfile():
+                        continue
+                    dest = _safe_dest(member.name)
+                    if dest is None:
+                        continue
+                    src = tf.extractfile(member)
+                    if src is None:
+                        continue
+                    with src, open(dest, "wb") as dst:
+                        shutil.copyfileobj(src, dst, length=1024 * 1024)
+        else:
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    dest = _safe_dest(info.filename)
+                    if dest is None:
+                        continue
+                    with zf.open(info, "r") as src, open(dest, "wb") as dst:
+                        shutil.copyfileobj(src, dst, length=1024 * 1024)
 
         missing = [f for f in required_files if not (staging / f).is_file() or (staging / f).stat().st_size == 0]
         if missing:
@@ -341,20 +369,20 @@ class ModelManager:
         return all((spec.target_dir / f).is_file() and (spec.target_dir / f).stat().st_size > 0 for f in spec.required_files)
 
     def dependencies_for_engine(self, engine: str) -> List[str]:
-        eng = (engine or "fun_asr_nano").lower()
-        if eng == "sensevoice":
-            return ["silero_vad", "sensevoice"]
-        if eng == "qwen3_asr":
-            return ["silero_vad", "llama_runtime", "qwen3_asr"]
-        return ["silero_vad", "llama_runtime", "fun_asr_nano"]
+        eng = (engine or "qwen3_asr").lower()
+        if eng == "x_asr":
+            return ["silero_vad", "x_asr"]
+        if eng == "fun_asr_nano":
+            return ["silero_vad", "llama_runtime", "fun_asr_nano"]
+        return ["silero_vad", "llama_runtime", "qwen3_asr"]
 
     def asr_assets_ready(self, engine: str) -> bool:
-        eng = (engine or "fun_asr_nano").lower()
+        eng = (engine or "qwen3_asr").lower()
         req = [a for a in self.dependencies_for_engine(eng) if a != "silero_vad"]
         return all(self.is_installed(a) for a in req)
 
     def required_assets_for_config(self, cfg_dict: Dict[str, Any]) -> List[str]:
-        asr_engine = (cfg_dict.get("asr") or {}).get("engine", "fun_asr_nano")
+        asr_engine = (cfg_dict.get("asr") or {}).get("engine", "qwen3_asr")
         return self.dependencies_for_engine(asr_engine)
 
     def missing_assets_for_config(self, cfg_dict: Dict[str, Any]) -> List[str]:
@@ -366,7 +394,7 @@ class ModelManager:
         active_engine: str,
         loading_engine: str = "",
         failed_engine: str = "",
-        recommended_engine: str = "fun_asr_nano",
+        recommended_engine: str = "qwen3_asr",
     ) -> List[Dict[str, Any]]:
         """Unified product-facing model rows combining selection, download size, progress, and runtime state."""
         catalog = self._catalog()
@@ -514,14 +542,21 @@ class ModelManager:
                 dest = spec.target_dir / spec.filename
                 _download_with_resume(spec.urls, dest, on_progress=_progress, cancel_event=self._cancel)
             else:
-                tmp_zip = self.models_dir / f".download_{spec.id}.zip"
-                _download_with_resume(spec.urls, tmp_zip, on_progress=_progress, cancel_event=self._cancel)
+                ext = ".tar.bz2" if spec.archive_format == "tar.bz2" else ".zip"
+                tmp_arch = self.models_dir / f".download_{spec.id}{ext}"
+                _download_with_resume(spec.urls, tmp_arch, on_progress=_progress, cancel_event=self._cancel)
                 with self._lock:
                     self._states[spec.id].status = "extracting"
                 keep = (".dll",) if spec.kind == "runtime" else None
-                _safe_extract_staged(tmp_zip, spec.target_dir, spec.required_files, keep_exts=keep)
+                _safe_extract_staged(
+                    tmp_arch,
+                    spec.target_dir,
+                    spec.required_files,
+                    keep_exts=keep,
+                    archive_format=spec.archive_format,
+                )
                 try:
-                    tmp_zip.unlink(missing_ok=True)
+                    tmp_arch.unlink(missing_ok=True)
                 except Exception:
                     pass
                 if spec.kind == "runtime":
@@ -568,7 +603,7 @@ class ModelManager:
         hw = detect_hardware()
         explicit = (model_id or "").strip().lower()
         cfg_file = settings_path if settings_path is not None else SETTINGS_PATH
-        engine = explicit or (load_config(cfg_file).asr.engine if cfg_file.is_file() else hw.get("recommended_engine", "fun_asr_nano"))
+        engine = explicit or (load_config(cfg_file).asr.engine if cfg_file.is_file() else hw.get("recommended_engine", "qwen3_asr"))
         if engine not in SUPPORTED_ENGINES:
             raise ValueError(f"Unknown model id: {engine!r}")
         backend = hw.get("recommended_llama_backend", "cpu")
@@ -610,7 +645,7 @@ def _cli_main(argv: Optional[List[str]] = None) -> int:
     import argparse
 
     parser = argparse.ArgumentParser(description="Download recommended VoiceFlow models and runtime.")
-    parser.add_argument("--model", default="", help="ASR model ID (fun_asr_nano, qwen3_asr, sensevoice).")
+    parser.add_argument("--model", default="", help="ASR model ID (qwen3_asr, fun_asr_nano, x_asr).")
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args(argv)
 

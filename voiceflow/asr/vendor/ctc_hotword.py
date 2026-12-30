@@ -1,5 +1,5 @@
 # coding: utf-8
-"""Shared CTC HotwordRadar and ResultIntegrator for Fun-ASR-Nano and SenseVoice-Small."""
+"""Shared CTC HotwordRadar and ResultIntegrator for Fun-ASR-Nano."""
 
 import re
 import numpy as np

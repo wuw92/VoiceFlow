@@ -51,11 +51,37 @@ def test_lexicon_alias_guardrails_and_speculative_polisher(tmp_path):
     assert trim_trailing_period("无语。。") == "无语。。"
     assert needs_llm_polish("今天天气不错。")[0] is False
     assert needs_llm_polish("当前的App和Remote保持了最新")[0] is False
+    assert needs_llm_polish("这种我建议触发review")[0] is False
     assert needs_llm_polish("I missed anything.")[0] is False
+    # Clean well-punctuated medium sentences bypass LLM (including '是不是'/'而不是' without false self-correction)
+    assert needs_llm_polish("我觉得当前的文档有很多重复的内容，你可以帮我看一下，它是不是可以做一些简化工作呢？")[0] is False
+    assert needs_llm_polish("我觉得这个应该覆盖所有重连的场景，而不是说 RDP 啊什么的，相当于设计是否合理简洁。")[0] is False
+    # Unpunctuated long run-on (>28 chars) and CJK-adjacent multi-word lowercase English still trigger LLM
+    assert needs_llm_polish("这是一段超过二十八个字但是完全没有任何逗号句号的连续长句子需要标点")[0] is True
+    assert needs_llm_polish("帮我看一下这个fast api路由")[0] is True
     assert needs_llm_polish("帮我看一下 fast api 路由")[0] is True
     assert needs_llm_polish("呃，今天这个 FastAPI 性能有点问题。")[0] is True
     assert clean_disfluencies("当前的App和Remote保持了最新") == "当前的 App 和 Remote 保持了最新"
+    assert clean_disfluencies("这种我建议触发review") == "这种我建议触发 review"
     assert clean_disfluencies("这是第1句测试") == "这是第1句测试"
+    from voiceflow.polish.sanitizer import is_filler_only
+    assert is_filler_only("嗯。") is True and is_filler_only("うん。") is True and is_filler_only("好啊") is False
+
+    # Short 2-char CJK aliases require near-exact match (never falsely replace '后的' -> 'hook' or '衣服' -> 'diff')
+    alias_hot = tmp_path / "hotwords_alias.txt"
+    alias_hot.write_text("hook | 后课\ndiff | 力幅\nGraphQL | GQL\nPowerShell | power sharp ~~~ PowerSharp\nVoiceFlow\n", encoding="utf-8")
+    alias_store = LexiconStore(hotwords_path=alias_hot, rules_path=tmp_path / "rules_alias.txt")
+    assert alias_store.apply("最后最后的这个好像不是。")[0] == "最后最后的这个好像不是。"
+    assert alias_store.apply("几天之后的定时任务")[0] == "几天之后的定时任务"
+    assert alias_store.apply("买件衣服和礼物")[0] == "买件衣服和礼物"
+    assert alias_store.apply("这两种后课和新的力幅")[0] == "这两种hook和新的diff"
+    assert alias_store.list_polish_hotwords() == [
+        "hook(误听: 后课)",
+        "diff(误听: 力幅)",
+        "GraphQL(误听: GQL)",
+        "PowerShell(误听: power sharp)",
+        "VoiceFlow",
+    ]
 
     ok_neg, out_neg, r_neg = validate_polished_output("不要删除生产数据库", "删除生产数据库")
     assert ok_neg is False and r_neg == "negation_dropped" and out_neg == "不要删除生产数据库"
@@ -110,6 +136,19 @@ def test_lexicon_alias_guardrails_and_speculative_polisher(tmp_path):
         out2 = pol2.finalize(tail_segment="没有问题。")
         assert out2.hit_speculative is True and len(provider_calls) == 1
         assert "等待时间还是有点偏长" in out2.final_text and "没有问题" in out2.final_text
+
+        # Isolated trailing filler ('嗯。'/'うん。') is dropped without an extra LLM call or leftover '嗯。'
+        provider_calls.clear()
+        pol3 = SessionPolisher(
+            FakeProvider(),
+            cfg,
+            executor=pool,
+            context_getter=lambda: "",
+            cancel_event=threading.Event(),
+        )
+        pol3.submit_segment("这两种其实不值得。")
+        out3 = pol3.finalize(tail_segment="嗯。")
+        assert len(provider_calls) == 0 and out3.final_text == "这两种其实不值得。"
 
 
 def test_p1_numeric_lexicon_and_strict_guardrail_and_hotkey_repeat(tmp_path):

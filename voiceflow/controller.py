@@ -56,9 +56,11 @@ from voiceflow.ui.hud import StatusHUD
 
 _ASR_CTX_TERM_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.\-+]{1,24}")
 _STOP_SENTINEL = object()
-_TAIL_DRAIN_MAX_SEC = 0.25         # Hard cap for in-flight WASAPI/RDP tail audio after key release
-_TAIL_ALREADY_SILENT_MS = 120.0    # >= 120ms silent before release -> 0ms drain wait
-_TAIL_DECAY_SILENT_MS = 96.0       # 3 consecutive quiet 32ms frames during drain -> early exit
+_TAIL_DRAIN_FAST_SEC = 0.25        # Hard cap for local/low-latency microphones
+_TAIL_DRAIN_SLOW_SEC = 0.50        # Extended cap for high-latency virtual/slow-opening microphones
+_TAIL_ALREADY_SILENT_MS = 120.0    # >= 120ms silent after observed speech -> 0ms drain wait
+_TAIL_DECAY_SILENT_MS = 96.0       # 3 consecutive quiet 32ms frames after observed speech -> early exit
+_MIC_FIRST_FRAME_TIMEOUT_SEC = 2.5 # Maximum wait for first PCM callback on cold mic open
 
 
 @dataclass(frozen=True)
@@ -92,6 +94,9 @@ class DictationSession:
     asr_errors: List[str] = field(default_factory=list)
     total_asr_ms: float = 0.0
     total_audio_sec: float = 0.0
+    raw_audio_sec: float = 0.0
+    vad_speech_frames: int = 0
+    mic_live: bool = True
     watchdog_timer: Optional[threading.Timer] = None
     lock: threading.Lock = field(default_factory=threading.Lock)
     finalized: bool = False
@@ -392,8 +397,6 @@ class DictationController:
                 idle_release_sec=30.0,
                 on_level=self.hud.update_level,
             )
-            # Warm WASAPI graph once in background then immediately release mic (on-demand + 30s warm-hold)
-            threading.Thread(target=self._audio.warmup, daemon=True, name="vf-audio-warmup").start()
             self._hotkey = HotkeyManager(
                 cfg.input,
                 on_start=self.start_dictation,
@@ -620,10 +623,11 @@ class DictationController:
 
         target = capture_window_identity_fast() if self._enable_hw_io else WindowSnapshot()
         self.post_paste_observer.cancel(flush_for_target=target if self._enable_hw_io else None)
-        # Local ASR always benefits from ephemeral foreground title/workspace terms (100% offline, never uploaded).
-        # Sending context externally to an LLM polish API remains strictly gated by cfg.polish.context_enabled.
-        initial_terms = extract_workspace_terms(target, max_terms=16, probe_process=False)
-        asr_ctx = format_asr_context(initial_terms)
+        # Skip workspace/UIA context extraction when neither active ASR nor external polisher consumes it
+        active_eng = self.asr.current_engine_name or cfg.asr.engine
+        needs_context = (active_eng != "x_asr") or cfg.polish.context_enabled
+        initial_terms = extract_workspace_terms(target, max_terms=16, probe_process=False) if needs_context else []
+        asr_ctx = format_asr_context(initial_terms) if initial_terms else ""
 
         if self._audio is not None:
             audio_q = self._audio.begin_session()
@@ -632,8 +636,10 @@ class DictationController:
                 if self._hotkey:
                     self._hotkey.reset_state()
                 return None
+            mic_live = bool(getattr(self._audio, "has_live_frames", True))
         else:
             audio_q = queue.Queue()
+            mic_live = True
 
         with self._session_lock:
             if self._recording_session is not None or self._shutting_down.is_set():
@@ -656,6 +662,7 @@ class DictationController:
                 eval_gen=self.eval_ring.current_generation(),
                 polish_cancel=polish_cancel,
                 ephemeral_terms=list(initial_terms),
+                mic_live=mic_live,
             )
             # Construct SessionPolisher only when a polish provider is genuinely active
             if rt.provider is not None:
@@ -670,9 +677,12 @@ class DictationController:
                 )
             self._recording_session = sess
 
-        self.hud.show_recording(gen=sess.hud_gen)
+        if mic_live:
+            self.hud.show_recording(gen=sess.hud_gen)
+        else:
+            self.hud.show_connecting_mic(gen=sess.hud_gen)
 
-        if self._enable_hw_io and not target.is_elevated:
+        if self._enable_hw_io and needs_context and not target.is_elevated:
             def _enrich_context(s: DictationSession = sess) -> None:
                 try:
                     enriched = enrich_snapshot_with_uia(s.target, timeout=0.16)
@@ -711,7 +721,10 @@ class DictationController:
 
         with sess.lock:
             cur_preview = sess.lexicon_text
-        self.hud.show_transcribing(cur_preview, gen=sess.hud_gen)
+        if not self.asr.is_loaded_in_memory:
+            self.hud.show_waking_model(gen=sess.hud_gen)
+        else:
+            self.hud.show_transcribing(cur_preview, gen=sess.hud_gen)
 
         def _on_timeout(s: DictationSession = sess) -> None:
             if s.finalized:
@@ -776,10 +789,18 @@ class DictationController:
 
             drain_deadline: Optional[float] = None
             ended_audio = False
+            mic_unresponsive = False
             try:
                 while not sess.cancel_event.is_set() and not self._shutting_down.is_set():
                     if drain_deadline is None:
-                        chunk = sess.audio_q.get()
+                        if sess.mic_live:
+                            chunk = sess.audio_q.get()
+                        else:
+                            try:
+                                chunk = sess.audio_q.get(timeout=_MIC_FIRST_FRAME_TIMEOUT_SEC)
+                            except queue.Empty:
+                                mic_unresponsive = True
+                                break
                     else:
                         remaining = drain_deadline - time.monotonic()
                         if remaining <= 0.0:
@@ -793,12 +814,22 @@ class DictationController:
                         ended_audio = True
                         break
                     if chunk is _STOP_SENTINEL:
-                        if chunker.trailing_silence_ms >= _TAIL_ALREADY_SILENT_MS:
+                        # Only exit at 0ms when speech was actually received and has already gone quiet;
+                        # otherwise drain in-flight audio (especially short phrases on high-latency devices).
+                        if chunker.has_seen_speech and chunker.trailing_silence_ms >= _TAIL_ALREADY_SILENT_MS:
                             break
                         if drain_deadline is None:
-                            drain_deadline = time.monotonic() + _TAIL_DRAIN_MAX_SEC
+                            slow_dev = bool(self._audio is not None and getattr(self._audio, "is_slow_open_device", False))
+                            cap_sec = _TAIL_DRAIN_SLOW_SEC if slow_dev else _TAIL_DRAIN_FAST_SEC
+                            drain_deadline = time.monotonic() + cap_sec
                         continue
 
+                    if not sess.mic_live:
+                        sess.mic_live = True
+                        if drain_deadline is None:
+                            self.hud.show_recording(gen=sess.hud_gen)
+
+                    sess.raw_audio_sec += float(len(chunk)) / 16000.0
                     if sess.eval_allowed:
                         sess.pcm_chunks.append(chunk)
                     for seg in chunker.push(chunk):
@@ -814,19 +845,41 @@ class DictationController:
                             cancel_event=sess.cancel_event,
                             on_result=lambda r, s=sess: self._on_asr_chunk(s, r),
                         )
-                    if drain_deadline is not None and chunker.trailing_silence_ms >= _TAIL_DECAY_SILENT_MS:
+                    if (
+                        drain_deadline is not None
+                        and chunker.has_seen_speech
+                        and chunker.trailing_silence_ms >= _TAIL_DECAY_SILENT_MS
+                    ):
                         break
             finally:
                 if self._audio and not ended_audio:
                     try:
-                        self._audio.end_session(sess.audio_q)
+                        if mic_unresponsive:
+                            self._audio.stop()
+                        else:
+                            self._audio.end_session(sess.audio_q)
                     except Exception:
                         pass
 
             if sess.cancel_event.is_set() or self._shutting_down.is_set():
                 return
 
+            if mic_unresponsive:
+                logger.warning(
+                    f"[Dictation] Microphone delivered 0 frames within {_MIC_FIRST_FRAME_TIMEOUT_SEC:.1f}s "
+                    f"on take={sess.take_id}; resetting stream"
+                )
+                sess.cancel_event.set()
+                sess.polish_cancel.set()
+                if sess.polisher is not None:
+                    sess.polisher.abort()
+                self._finish_session(sess, hud_kind="error", hud_msg="麦克风无响应，请重试", reset_hotkey=True)
+                return
+
+            sess.vad_speech_frames = chunker.total_speech_frames
             tail = chunker.flush()
+            if tail.has_speech and sess.vad_speech_frames == 0:
+                sess.vad_speech_frames = 1
             self.asr.submit(
                 session_id=sess.take_id,
                 samples=tail.samples,
@@ -938,7 +991,18 @@ class DictationController:
                 return
 
             if not full_lex and not tail_lex:
-                hud_kind, hud_msg = "cancelled", "未检测到语音"
+                logger.info(
+                    f"[Dictation] Empty take={sess.take_id} audio_in={sess.raw_audio_sec:.2f}s "
+                    f"vad_speech={sess.vad_speech_frames} mic_live={sess.mic_live}"
+                )
+                if sess.raw_audio_sec <= 0.0 and self._audio is not None:
+                    try:
+                        self._audio.stop()
+                    except Exception:
+                        pass
+                    hud_kind, hud_msg = "error", "未收到麦克风音频"
+                else:
+                    hud_kind, hud_msg = "cancelled", "未检测到语音"
                 return
 
             # When no polisher is active or Esc interrupted, deliver clean_disfluencies(full_lex) untouched

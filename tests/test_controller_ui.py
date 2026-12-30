@@ -1028,7 +1028,57 @@ def test_adaptive_tail_drain_zero_wait_when_silent_and_captures_in_flight_speech
         # Must include BOTH pre-release 8 frames AND post-release 4 speech frames (>= 12 frames = 6144 samples)
         assert submitted_lens and submitted_lens[-1] >= 12 * 512
 
-        # 3) AudioCapture.begin_session immediately sends EOF to any prior draining queue on back-to-back start
+        # 3) In-flight short phrase where ZERO speech has arrived yet at release -> MUST NOT exit at 0ms
+        submitted_lens.clear()
+        done_ev.clear()
+        stub_audio.is_slow_open_device = True
+        assert ctl.start_dictation() is not None
+        q3 = stub_audio.queues[-1]
+        q3.put(np.zeros(512 * 10, dtype=np.float32))      # 320ms silence so far (has_seen_speech=False!)
+        time.sleep(0.03)
+        ctl.stop_dictation()
+        # Short phrase finally arrives 60ms after key release -> must be captured instead of dropped!
+        time.sleep(0.06)
+        q3.put(np.full(512 * 5, 0.5, dtype=np.float32))   # 160ms in-flight short word
+        q3.put(np.zeros(512 * 4, dtype=np.float32))       # 128ms decay silence -> early exit
+        assert done_ev.wait(timeout=2.0)
+        assert submitted_lens and submitted_lens[-1] >= 5 * 512
+
+        # 4) Cold mic shows connecting HUD until first real PCM frame arrives, then flips to recording
+        hud_calls = []
+        monkeypatch.setattr(ctl.hud, "show_connecting_mic", lambda **kw: hud_calls.append("connecting"))
+        monkeypatch.setattr(ctl.hud, "show_recording", lambda **kw: hud_calls.append("recording"))
+        monkeypatch.setattr(ctl.hud, "show_waking_model", lambda **kw: hud_calls.append("waking"))
+        stub_audio.has_live_frames = False
+        done_ev.clear()
+        assert ctl.start_dictation() is not None
+        assert hud_calls == ["connecting"]
+        q4 = stub_audio.queues[-1]
+        q4.put(np.full(512 * 6, 0.5, dtype=np.float32))
+        deadline = time.monotonic() + 2.0
+        while "recording" not in hud_calls and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert hud_calls == ["connecting", "recording"]
+        # Parked ASR engine triggers explicit "waking" HUD on stop
+        ctl.asr._engine = None
+        ctl.asr._parked_for_idle = True
+        ctl.stop_dictation()
+        assert "waking" in hud_calls
+        ctl.asr._engine = StubAsr()
+        ctl.asr._parked_for_idle = False
+        q4.put(np.zeros(512 * 4, dtype=np.float32))
+        assert done_ev.wait(timeout=2.0)
+
+        # 5) X-ASR with polish.context_enabled=False skips workspace term extraction completely
+        ws_calls = []
+        monkeypatch.setattr("voiceflow.controller.extract_workspace_terms", lambda *a, **kw: ws_calls.append(1) or [])
+        stub_audio.has_live_frames = True
+        done_ev.clear()
+        assert ctl.start_dictation() is not None
+        assert ws_calls == []
+        ctl.cancel_dictation()
+
+        # 6) AudioCapture.begin_session immediately sends EOF to any prior draining queue on back-to-back start
         cap = AudioCapture()
         cap._running = True
         cap._stream = type("S", (), {"active": True})()
@@ -1037,6 +1087,11 @@ def test_adaptive_tail_drain_zero_wait_when_silent_and_captures_in_flight_speech
         second_q = cap.begin_session()
         assert first_q is not None and second_q is not None and first_q is not second_q
         assert first_q.get_nowait() is None  # Prior draining queue instantly finalized!
+
+        # 7) HUD renders 'connecting' mode cleanly without errors
+        from voiceflow.ui.hud import render_pill_image
+        img = render_pill_image(mode="connecting", accent_hex="#FBBF24", text="正在连接麦克风…")
+        assert img.size[0] > 100 and img.size[1] > 40
     finally:
         ctl._audio = None
         ctl.stop()

@@ -876,13 +876,20 @@ def test_back_to_back_injected_keyup_rdp_keepalive_and_vad_silence_trim(monkeypa
     cap._stream = SimpleNamespace(active=True)
     cap._running = True
     cap._started_at = time.monotonic() - 3.0  # Opened 3s ago with zero callbacks -> hung/silent driver!
+    assert cap.has_live_frames is False
     assert cap.is_healthy() is False
     cap._last_callback_at = time.monotonic() - 3.5
+    assert cap.has_live_frames is True
     assert cap.is_healthy() is True  # Unified 4.5s stale tolerance
     cap._last_callback_at = time.monotonic() - 5.0
     assert cap.is_healthy() is False
-    cap._resolved_device_name = "Remote Audio"
-    assert cap._effective_idle_release_sec() == 300.0
+    # Adaptive warm-hold driven by measured cold-open latency (no hardcoded Remote Audio check); Bluetooth HFP stays 30s
+    cap._cold_open_sec = 0.85
+    cap._resolved_device_name = "Virtual Mic"
+    assert cap._effective_idle_release_sec() == 900.0
+    cap._resolved_device_name = "Headset Hands-Free AG Audio"
+    assert cap._effective_idle_release_sec() == 30.0
+    cap._cold_open_sec = 0.04
     cap._resolved_device_name = "USB Microphone"
     assert cap._effective_idle_release_sec() == 30.0
 

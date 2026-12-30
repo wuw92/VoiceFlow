@@ -137,7 +137,9 @@ class SessionPolisher:
 
             if len(pending_text) >= self._cfg.block_min_chars:
                 self._flush_pending_as_block_locked()
-            elif len(pending_text) >= 12:
+            elif len(pending_text) >= 12 and self._should_bypass_inline(
+                pending_text, has_prior_block=bool(self._block_futures)
+            ) is None:
                 my_ver = self._version
                 self._spec_timer = threading.Timer(
                     self._cfg.speculative_pause_sec,
@@ -279,12 +281,18 @@ class SessionPolisher:
                 self._spec_cancel = None
 
     def _wait_future_cancellable(self, fut: Future[Tuple[str, str]], raw_block: str, deadline: float) -> Tuple[str, str]:
-        while not fut.done():
-            if self._cancel.is_set():
-                return clean_disfluencies(raw_block), "aborted"
-            if time.monotonic() >= deadline:
-                return clean_disfluencies(raw_block), "timeout"
-            time.sleep(0.03)
+        if not fut.done():
+            done_ev = threading.Event()
+            fut.add_done_callback(lambda _f: done_ev.set())
+            while not done_ev.is_set():
+                if self._cancel.is_set():
+                    return clean_disfluencies(raw_block), "aborted"
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return clean_disfluencies(raw_block), "timeout"
+                done_ev.wait(timeout=min(0.05, rem))
+        if self._cancel.is_set():
+            return clean_disfluencies(raw_block), "aborted"
         try:
             return fut.result()
         except Exception as e:

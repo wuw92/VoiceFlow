@@ -23,9 +23,10 @@ _PA_FINGERPRINT: Optional[Tuple[str, ...]] = None
 _ACTIVE_STREAMS = 0
 
 
-def _is_virtual_remote_audio(name: str) -> bool:
-    """Virtual remote channels (e.g. RDP) have no Bluetooth HFP side effect and pay high cold-open latency."""
-    return "remote audio" in (name or "").lower()
+def _is_bluetooth_hfp_device(name: str) -> bool:
+    """Bluetooth Hands-Free Profile degrades stereo A2DP playback while open, so always release promptly."""
+    low = (name or "").lower()
+    return "hands-free" in low or "hfp" in low
 
 
 class _WAVEINCAPSW(ctypes.Structure):
@@ -171,12 +172,28 @@ class AudioCapture:
         self._stream_tracked = False
         self._started_at: float = 0.0
         self._last_callback_at: float = 0.0
+        self._cold_open_sec: float = 0.0
         self._current_level: float = 0.0
         self._idle_timer: Optional[threading.Timer] = None
 
     @property
     def current_level(self) -> float:
         return self._current_level
+
+    @property
+    def has_live_frames(self) -> bool:
+        """True only once the active stream has actually delivered at least one PCM callback."""
+        return self.is_running and self._last_callback_at > 0.0
+
+    @property
+    def cold_open_sec(self) -> float:
+        """Measured time (s) from stream.start() to first PCM callback on the current/last stream."""
+        return self._cold_open_sec
+
+    @property
+    def is_slow_open_device(self) -> bool:
+        """True for devices whose measured cold-open handshake exceeds 250ms (e.g. virtual/remote audio)."""
+        return self._cold_open_sec >= 0.25
 
     @staticmethod
     def list_input_devices() -> list[dict]:
@@ -224,8 +241,14 @@ class AudioCapture:
         return (now - self._last_callback_at) <= max_stale_sec
 
     def _effective_idle_release_sec(self) -> float:
-        if self._idle_release_sec >= 5.0 and _is_virtual_remote_audio(self._resolved_device_name):
-            return max(self._idle_release_sec, 300.0)
+        # Adaptive warm-hold driven by measured first-frame cold-open latency rather than hardcoded device names.
+        # Bluetooth HFP always keeps the short release window to avoid locking headsets out of A2DP stereo.
+        if (
+            self._idle_release_sec >= 5.0
+            and self.is_slow_open_device
+            and not _is_bluetooth_hfp_device(self._resolved_device_name)
+        ):
+            return max(self._idle_release_sec, 900.0)
         return self._idle_release_sec
 
     def _resolve_device_candidates(self) -> list[Optional[int]]:
@@ -374,20 +397,13 @@ class AudioCapture:
         logger.debug(f"[AudioCapture] Idle {self._effective_idle_release_sec():.0f}s; releasing microphone")
         self.stop()
 
-    def warmup(self) -> bool:
-        """Pre-warm audio graph once then release mic (RDP Remote Audio uses longer warm-hold during active work)."""
-        if self.start():
-            hold_sec = self._effective_idle_release_sec()
-            self.stop()
-            logger.info(f"[AudioCapture] Microphone warmed and released (on-demand + {hold_sec:.0f}s warm-hold)")
-            return True
-        return False
-
     def stop(self) -> None:
         """Detach stream under lock, then stop/close outside lock to prevent PortAudio callback deadlock."""
         with self._lock:
             self._cancel_idle_timer_locked()
             self._running = False
+            self._started_at = 0.0
+            self._last_callback_at = 0.0
             self._current_level = 0.0
             self._preroll.clear()
             if self._active_q is not None:
@@ -452,7 +468,15 @@ class AudioCapture:
 
     def _callback(self, indata: np.ndarray, frames: int, time_info, status) -> None:
         try:
-            self._last_callback_at = time.monotonic()
+            now = time.monotonic()
+            if self._last_callback_at <= 0.0 and self._started_at > 0.0:
+                self._cold_open_sec = max(0.0, now - self._started_at)
+                if self._cold_open_sec >= 0.25:
+                    logger.info(
+                        f"[AudioCapture] First PCM frame arrived in {self._cold_open_sec:.2f}s "
+                        f"(adaptive warm-hold={self._effective_idle_release_sec():.0f}s)"
+                    )
+            self._last_callback_at = now
             mono, self._active_ch = select_active_mono(indata, preferred_ch=self._active_ch)
             pcm16k = self._fir.process(mono) if self._sample_rate == 48000 else mono
 

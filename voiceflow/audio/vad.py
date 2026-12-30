@@ -176,9 +176,22 @@ class VadSegmenter:
         self._frame_speech: List[bool] = []
         self._frame_probs: List[float] = []
         self._speech_frames = 0
+        self._total_speech_frames = 0
         self._trailing_silence = 0
         self._emitted_segments = 0
         self._incoming_overlap_frames = 0
+
+    @property
+    def has_seen_speech(self) -> bool:
+        """True once any confirmed or soft-envelope speech frame has been observed in this take."""
+        if self._emitted_segments > 0 or self._speech_frames > 0:
+            return True
+        soft = min(0.15, self._threshold * 0.3)
+        return any(p >= soft for p in self._frame_probs)
+
+    @property
+    def total_speech_frames(self) -> int:
+        return self._total_speech_frames
 
     @property
     def trailing_silence_ms(self) -> float:
@@ -240,6 +253,7 @@ class VadSegmenter:
             self._frame_probs.append(prob)
             if is_speech:
                 self._speech_frames += 1
+                self._total_speech_frames += 1
                 self._trailing_silence = 0
             else:
                 self._trailing_silence += 1

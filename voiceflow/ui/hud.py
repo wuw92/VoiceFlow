@@ -162,7 +162,7 @@ def render_pill_image(
         txt_dp = min(340.0, _text_width(probe_draw, text, font_main) / K)
         timer_dp = _text_width(probe_draw, timer_text or "0:00", font_timer) / K
         pill_w = 16 + 10 + 10 + 32 + 12 + txt_dp + 12 + max(30.0, timer_dp) + 16
-    elif mode in ("transcribing", "polishing"):
+    elif mode in ("connecting", "transcribing", "polishing"):
         txt_dp = _text_width(probe_draw, text, font_main) / K
         badge_dp = (_text_width(probe_draw, badge, font_badge) / K + 16.0) if badge else 0.0
         gap_b = 12.0 if badge else 0.0
@@ -262,7 +262,7 @@ def render_pill_image(
             anchor="rm",
         )
 
-    elif mode in ("transcribing", "polishing"):
+    elif mode in ("connecting", "transcribing", "polishing"):
         for i in range(3):
             wave_v = 0.5 + 0.5 * math.sin(phase * 6.0 - i * 1.1)
             cx = px0 + dp(22 + i * 9)
@@ -610,10 +610,22 @@ class StatusHUD:
     def _is_stale(self, gen: int) -> bool:
         return gen > 0 and gen < self._active_gen
 
+    def show_connecting_mic(self, *, gen: int = 0) -> None:
+        """Honest readiness state while a cold microphone stream finishes its handshake before first PCM frame."""
+        if self._is_stale(gen):
+            return
+        self._put(("processing", "connecting", "#FBBF24", "正在连接麦克风…", ""))
+
     def show_recording(self, *, gen: int = 0) -> None:
         if self._is_stale(gen):
             return
         self._put(("recording", time.monotonic()))
+
+    def show_waking_model(self, *, gen: int = 0) -> None:
+        """Inform the user explicitly when an idle-parked ASR model is reloading into VRAM/RAM."""
+        if self._is_stale(gen):
+            return
+        self._put(("processing", "transcribing", "#A78BFA", "唤醒模型中…", ""))
 
     def update_level(self, level: float) -> None:
         self._put(("level", max(0.0, min(1.0, float(level)))))
@@ -830,7 +842,7 @@ class StatusHUD:
                             opacity = max(0.0, (state["hide_at"] - now_m) / 0.22)
                             state["dirty"] = True
 
-                    need_frame = state["dirty"] or state["mode"] in ("recording", "transcribing", "polishing")
+                    need_frame = state["dirty"] or state["mode"] in ("recording", "connecting", "transcribing", "polishing")
                     if need_frame:
                         timer_str = ""
                         if state["mode"] == "recording":
@@ -861,10 +873,10 @@ class StatusHUD:
                             state["visible"] = True
                         state["dirty"] = False
 
-                # 录音 25 FPS 保证声波丝滑，处理中降到 12 FPS 减少与 CPU ASR 争核；idle 在循环顶阻塞等待
+                # 录音 25 FPS 保证声波丝滑，连接/处理中降到 12 FPS 减少争核；idle 在循环顶阻塞等待
                 if state["mode"] == "recording":
                     time.sleep(0.04)
-                elif state["mode"] in ("transcribing", "polishing"):
+                elif state["mode"] in ("connecting", "transcribing", "polishing"):
                     time.sleep(0.08)
                 elif state["mode"] != "idle":
                     time.sleep(0.04)

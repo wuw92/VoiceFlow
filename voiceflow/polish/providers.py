@@ -224,10 +224,11 @@ class OpenAICompatProvider:
         sent_max_tokens = max_tokens is not None and not self._omit_max_tokens
         if sent_max_tokens:
             payload["max_tokens"] = int(max_tokens)
+        req_timeout = (min(1.0, self._timeout_sec), self._timeout_sec)
         resp = sess.post(
             self._endpoint_url,
             json=payload,
-            timeout=self._timeout_sec,
+            timeout=req_timeout,
         )
         # Adapt universally to endpoints/models rejecting max_tokens (e.g. reasoning models, proxy aliases)
         # instead of maintaining a fragile model-name prefix list.
@@ -239,7 +240,7 @@ class OpenAICompatProvider:
                 resp = sess.post(
                     self._endpoint_url,
                     json=payload,
-                    timeout=self._timeout_sec,
+                    timeout=req_timeout,
                 )
         resp.raise_for_status()
         data = resp.json()

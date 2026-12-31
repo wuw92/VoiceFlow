@@ -45,20 +45,27 @@ def test_fir_anti_aliasing_and_vad_preserves_tail_speech():
     rms_1k = float(np.sqrt(np.mean(out_1k[30:] ** 2)))
     assert rms_1k > 0.65 and (rms_12k / rms_1k) < 0.05
 
-    # P0 regression: 6.0s speech + 224ms interior pause + 7.8s speech = 14.05s -> flush MUST keep 7.8s tail
+    # P0 regression: 6.0s speech + 224ms interior pause + 7.8s speech = 14.05s -> safety cut preserves 7.8s tail
     probs = [0.95] * 188 + [0.02] * 7 + [0.95] * 244
-    vad = VadSegmenter(
-        vad=ScriptedVad(probs),
-        min_seg_sec=5.0,
-        max_seg_sec=14.0,
-        silence_ms=550,
-        trailing_min_seg_sec=5.0,
-        trailing_silence_ms=700,
-    )
+    vad = VadSegmenter(vad=ScriptedVad(probs), max_seg_sec=14.0)
     segs = vad.push(_pcm_frames(len(probs)))
-    assert len(segs) == 1
+    assert len(segs) == 1 and segs[0].overlap_sec == 0.0
     tail = vad.flush()
     assert tail.duration_sec >= 7.0
+
+    # Whole-take invariant: long mid-sentence pauses (0.8s, 1.5s) under max_seg_sec NEVER split the take
+    paused_probs = [0.95] * 160 + [0.02] * 25 + [0.95] * 160 + [0.02] * 47 + [0.95] * 160  # ~17.7s
+    vad_whole = VadSegmenter(vad=ScriptedVad(paused_probs), max_seg_sec=28.0)
+    assert vad_whole.push(_pcm_frames(len(paused_probs))) == []
+    whole_tail = vad_whole.flush()
+    assert whole_tail.has_speech is True and whole_tail.overlap_sec == 0.0 and whole_tail.duration_sec >= 17.0
+
+    # Leading-silence cap: 10s dead air before 20s speech must NOT prematurely trip the 28s safety ceiling
+    lead_sil_probs = [0.02] * 313 + [0.95] * 625  # 10s silence + 20s speech
+    vad_lead = VadSegmenter(vad=ScriptedVad(lead_sil_probs), max_seg_sec=28.0)
+    assert vad_lead.push(_pcm_frames(len(lead_sil_probs))) == []
+    lead_tail = vad_lead.flush()
+    assert lead_tail.has_speech is True and 19.5 <= lead_tail.duration_sec <= 21.0
 
 
 def test_hotkey_state_machine_auto_hold_toggle():
@@ -475,7 +482,7 @@ def test_p0_real_installed_silero_vad_with_800_sample_blocks_and_silence_suppres
         vad2 = SileroOnnxVad(model_path)
         # Verify shared ONNX session reuse (Top-4 perf: zero per-take ONNX reload!)
         assert vad1._sess is vad2._sess
-        chunker = VadSegmenter(vad=vad1, min_seg_sec=5.0, max_seg_sec=14.0, silence_ms=550)
+        chunker = VadSegmenter(vad=vad1, max_seg_sec=14.0)
 
         zero_block = np.zeros(800, dtype=np.float32)
         emitted_sil = []
@@ -487,7 +494,7 @@ def test_p0_real_installed_silero_vad_with_800_sample_blocks_and_silence_suppres
 
     # P1-04: Verify incoming overlap belongs to the NEXT segment (not the outgoing one!)
     probs = [0.95] * 470
-    seg_chunker = VadSegmenter(vad=ScriptedVad(probs), min_seg_sec=5.0, max_seg_sec=14.0, hard_overlap=0.6)
+    seg_chunker = VadSegmenter(vad=ScriptedVad(probs), max_seg_sec=14.0, hard_overlap=0.6)
     segs = seg_chunker.push(_pcm_frames(470))
     tail = seg_chunker.flush()
     assert len(segs) == 1
@@ -1005,7 +1012,7 @@ def test_back_to_back_injected_keyup_rdp_keepalive_and_vad_silence_trim(monkeypa
                 return 0.22
             return 0.05
 
-    seg = VadSegmenter(vad=PatternVad(), min_seg_sec=4.0, max_seg_sec=9.0, silence_ms=1000)
+    seg = VadSegmenter(vad=PatternVad(), max_seg_sec=28.0)
     assert seg.push(np.zeros(80 * 512, dtype=np.float32)) == []
     # 5) Clean single-HostAPI listing, WASAPI-first resolution, virtual-cable avoidance, and fallback reclaim
     fake_hostapis = [

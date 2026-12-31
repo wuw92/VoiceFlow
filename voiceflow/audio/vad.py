@@ -1,5 +1,5 @@
 # coding: utf-8
-"""Silero VAD ONNX semantic chunker (preserves tail speech on max-duration interior pause cuts and zero-overlap pauses)."""
+"""Silero VAD ONNX whole-take speech detector & long-take safety segmenter."""
 
 from __future__ import annotations
 
@@ -141,32 +141,28 @@ class AudioSegment:
 
 class VadSegmenter:
     """
-    Semantic phrase segmenter driven by Silero VAD:
-    - Natural pause cut once duration >= min_seg_sec (incoming overlap accurately tracked).
-    - At max_seg_sec, searches interior pause; discards silence-only windows so ASR never hallucinates on silence.
+    Whole-take Silero VAD buffer & safety segmenter:
+    - Never splits on mid-sentence pauses so ASR keeps full acoustic and semantic context.
+    - Caps leading silence before speech onset so dead air never consumes the duration ceiling.
+    - Only splits when a continuous take reaches max_seg_sec (model context-window guardrail),
+      picking the longest interior pause in the latter 65% of the buffer (zero overlap), or
+      falling back to a hard-overlap cut when the speaker never paused.
     """
 
     def __init__(
         self,
         vad: Optional[FrameVad] = None,
         *,
-        min_seg_sec: float = 3.0,
-        max_seg_sec: float = 9.0,
-        silence_ms: int = 420,
+        max_seg_sec: float = 28.0,
         threshold: float = 0.5,
         hard_overlap: float = 0.6,
-        trailing_min_seg_sec: float = 3.0,
-        trailing_silence_ms: int = 500,
     ):
         self._vad = vad or create_vad()
-        self._min_frames = max(1, int(round(min_seg_sec * SAMPLE_RATE / FRAME_SAMPLES)))
-        self._max_frames = max(self._min_frames + 1, int(round(max_seg_sec * SAMPLE_RATE / FRAME_SAMPLES)))
-        self._silence_frames = max(1, int(round(silence_ms * SAMPLE_RATE / 1000.0 / FRAME_SAMPLES)))
-        self._trailing_min_frames = max(1, int(round(trailing_min_seg_sec * SAMPLE_RATE / FRAME_SAMPLES)))
-        self._trailing_silence_frames = max(1, int(round(trailing_silence_ms * SAMPLE_RATE / 1000.0 / FRAME_SAMPLES)))
+        self._max_frames = max(10, int(round(max_seg_sec * SAMPLE_RATE / FRAME_SAMPLES)))
         self._threshold = float(threshold)
         self._hard_overlap_frames = int(round(max(0.0, float(hard_overlap)) * SAMPLE_RATE / FRAME_SAMPLES))
         self._min_speech_frames = 3
+        self._max_leading_silence_frames = 20  # ~640ms pre-speech buffer (covers soft onset + 160ms pad)
         self.reset()
 
     def reset(self) -> None:
@@ -177,7 +173,6 @@ class VadSegmenter:
         self._frame_probs: List[float] = []
         self._speech_frames = 0
         self._total_speech_frames = 0
-        self._trailing_silence = 0
         self._post_cut_silence_ms: float = 0.0
         self._emitted_segments = 0
         self._incoming_overlap_frames = 0
@@ -209,17 +204,11 @@ class VadSegmenter:
 
     def _rebuild_tail_state(self) -> None:
         self._speech_frames = sum(1 for s in self._frame_speech if s)
-        sil = 0
-        for s in reversed(self._frame_speech):
-            if s:
-                break
-            sil += 1
-        self._trailing_silence = sil
 
     def _find_best_pause_frame(self) -> Optional[int]:
-        """Locate longest interior silence run >= 5 frames (~160ms) in the latter 75% of buffer."""
+        """Locate longest interior silence run >= 5 frames (~160ms) in the latter 65% of buffer."""
         n = len(self._frame_speech)
-        start_search = max(self._min_frames // 2, int(n * 0.25))
+        start_search = int(n * 0.35)
         best_len = 0
         best_end = -1
         cur_len = 0
@@ -257,21 +246,18 @@ class VadSegmenter:
             if is_speech:
                 self._speech_frames += 1
                 self._total_speech_frames += 1
-                self._trailing_silence = 0
-            else:
-                self._trailing_silence += 1
+            elif (
+                self._speech_frames == 0
+                and self._incoming_overlap_frames == 0
+                and len(self._frames) > self._max_leading_silence_frames
+            ):
+                del self._frames[0]
+                del self._frame_speech[0]
+                del self._frame_probs[0]
 
             n_frames = len(self._frames)
-            min_f = self._min_frames if self._emitted_segments == 0 else self._trailing_min_frames
-            sil_f = self._silence_frames if self._emitted_segments == 0 else self._trailing_silence_frames
-
-            # 1) Natural pause cut (zero outgoing overlap)
-            if self._speech_frames >= self._min_speech_frames and n_frames >= min_f and self._trailing_silence >= sil_f:
-                seg = self._consume_prefix(n_frames, outgoing_overlap_frames=0)
-                if seg is not None:
-                    segments.append(seg)
-            # 2) Max duration reached
-            elif n_frames >= self._max_frames:
+            # Safety ceiling only: split only when a continuous take approaches the model context limit
+            if n_frames >= self._max_frames:
                 if self._speech_frames < self._min_speech_frames:
                     self._discard_prefix(n_frames)
                 else:

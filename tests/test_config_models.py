@@ -66,9 +66,18 @@ def test_config_persistence_presets_and_vulkan_catalog(tmp_path):
     assert derive_engine_policy("x_asr", hw={"has_discrete_gpu": True}) == (False, 0)
     assert loaded.polish.enabled is False and loaded.polish.context_enabled is False
 
-    # Legacy "sensevoice" settings migrate seamlessly to "x_asr"
-    migrated = AppConfig.from_dict({"asr": {"engine": "sensevoice", "use_gpu": False, "idle_unload_minutes": 0}})
-    assert migrated.asr.engine == "x_asr"
+    # Legacy "sensevoice" and old eager VAD chunking keys migrate cleanly to x_asr + 28s whole-take ceiling
+    migrated = AppConfig.from_dict({
+        "asr": {
+            "engine": "sensevoice",
+            "use_gpu": False,
+            "idle_unload_minutes": 0,
+            "vad_min_seg_sec": 4.5,
+            "vad_max_seg_sec": 12.0,
+            "vad_silence_ms": 580,
+        }
+    })
+    assert migrated.asr.engine == "x_asr" and migrated.asr.max_segment_sec == 28.0
 
     # Runtime catalog adapts CPU vs Vulkan zip URL
     cat_cpu = build_asset_catalog(tmp_path / "m", tmp_path / "r", llama_backend="cpu")

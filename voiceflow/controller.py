@@ -884,13 +884,9 @@ class DictationController:
             a = sess.cfg.asr
             chunker = VadSegmenter(
                 vad=create_vad(self._models_dir / "silero_vad.onnx"),
-                min_seg_sec=a.vad_min_seg_sec,
-                max_seg_sec=a.vad_max_seg_sec,
-                silence_ms=a.vad_silence_ms,
+                max_seg_sec=a.max_segment_sec,
                 threshold=a.vad_threshold,
                 hard_overlap=a.vad_hard_overlap,
-                trailing_min_seg_sec=a.vad_trailing_min_seg_sec,
-                trailing_silence_ms=a.vad_trailing_silence_ms,
             )
 
             drain_deadline: Optional[float] = None

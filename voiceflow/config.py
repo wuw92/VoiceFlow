@@ -31,13 +31,9 @@ class AsrConfig:
     language: str = "auto"             # "auto" | "zh" | "en" | "ja" | "ko" | "yue"
     use_gpu: bool = False
     idle_unload_minutes: int = 0       # 0 = keep resident; >0 auto-unloads VRAM/RAM when idle
-    vad_min_seg_sec: float = 4.5
-    vad_max_seg_sec: float = 12.0
-    vad_silence_ms: int = 580
+    max_segment_sec: float = 28.0      # Long-take safety ceiling (<=28s runs whole-take with zero cuts)
     vad_threshold: float = 0.5
     vad_hard_overlap: float = 0.6
-    vad_trailing_min_seg_sec: float = 4.0
-    vad_trailing_silence_ms: int = 620
 
 
 @dataclass(frozen=True)
@@ -123,13 +119,9 @@ class AppConfig:
             language=str(a.get("language", "auto")) or "auto",
             use_gpu=bool(a["use_gpu"]) if "use_gpu" in a else auto_gpu,
             idle_unload_minutes=_clamp_i(a.get("idle_unload_minutes", auto_idle), 0, 120, auto_idle),
-            vad_min_seg_sec=_clamp_f(a.get("vad_min_seg_sec", 4.5), 1.5, 12.0, 4.5),
-            vad_max_seg_sec=_clamp_f(a.get("vad_max_seg_sec", 12.0), 6.0, 30.0, 12.0),
-            vad_silence_ms=_clamp_i(a.get("vad_silence_ms", 580), 200, 2000, 580),
+            max_segment_sec=_clamp_f(a.get("max_segment_sec", 28.0), 15.0, 35.0, 28.0),
             vad_threshold=_clamp_f(a.get("vad_threshold", 0.5), 0.1, 0.9, 0.5),
             vad_hard_overlap=_clamp_f(a.get("vad_hard_overlap", 0.6), 0.0, 2.0, 0.6),
-            vad_trailing_min_seg_sec=_clamp_f(a.get("vad_trailing_min_seg_sec", 4.0), 1.5, 12.0, 4.0),
-            vad_trailing_silence_ms=_clamp_i(a.get("vad_trailing_silence_ms", 620), 250, 2500, 620),
         )
 
         p = raw.get("polish") if isinstance(raw.get("polish"), dict) else {}
